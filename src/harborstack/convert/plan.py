@@ -90,6 +90,7 @@ def to_ns(dt: datetime | None) -> int | None:
 # 按字段存在性探测单步 LLM 耗时，不按 agent 身份分支。
 DURATION_KEYS_MS = (
     "duration_ms",              # ATIF 标准字段
+    "llm_duration_ms",          # jiuwenswarm otel 转换字段
     "total_latency_ms",         # jiuwenswarm
     "llm_stream_duration_ms",   # kimi-cli（位于 step.extra）
     "latency_ms",
@@ -214,6 +215,131 @@ def _derive_system(model_name: str | None) -> str:
     return "unknown"
 
 
+def _explicit_llm_window(step) -> tuple[datetime, datetime, float, str] | None:
+    extra = getattr(step, "extra", None)
+    if not isinstance(extra, dict):
+        return None
+    start = parse_ts(extra.get("llm_start_time"))
+    end = parse_ts(extra.get("llm_end_time"))
+    if start is None or end is None or end < start:
+        return None
+    dur_ms = round((end - start).total_seconds() * 1000.0, 3)
+    return start, end, dur_ms, "measured:step.extra.llm_start_end"
+
+
+def _explicit_reasoning_window(step) -> tuple[datetime, datetime] | None:
+    extra = getattr(step, "extra", None)
+    if not isinstance(extra, dict):
+        return None
+    start = parse_ts(extra.get("reasoning_start_time"))
+    end = parse_ts(extra.get("reasoning_end_time"))
+    if start is None or end is None or end < start:
+        return None
+    return start, end
+
+
+def _explicit_tool_window(step, call: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    holders: list[dict[str, Any]] = []
+    if isinstance(call.get("extra"), dict):
+        holders.append(call["extra"])
+    call_id = call.get("tool_call_id")
+    if call_id:
+        for res in step.observation_results:
+            if res.get("source_call_id") == call_id and isinstance(res.get("extra"), dict):
+                holders.append(res["extra"])
+    for holder in holders:
+        start = parse_ts(holder.get("start_time"))
+        end = parse_ts(holder.get("end_time"))
+        if start is not None and end is not None and end >= start:
+            return start, end
+    return None
+
+
+def _interrupt_window(perm_intr: Any) -> tuple[datetime, datetime] | None:
+    if not isinstance(perm_intr, dict):
+        return None
+    start = parse_ts(perm_intr.get("prev_end_time"))
+    end = parse_ts(perm_intr.get("resumed_at"))
+    if end is None and start is not None:
+        wait_ms = perm_intr.get("wait_before_resume_ms")
+        if isinstance(wait_ms, (int, float)) and not isinstance(wait_ms, bool) and wait_ms >= 0:
+            end = start + timedelta(milliseconds=float(wait_ms))
+    if start is None and end is not None:
+        start = end
+    if end is None and start is not None:
+        end = start
+    if start is None or end is None:
+        return None
+    if end < start:
+        end = start
+    return start, end
+
+
+def _build_interrupt_spec(
+    *,
+    trace_id: int,
+    step_idx: int,
+    suffix: str,
+    name: str,
+    parent: int,
+    shared: dict[str, Any],
+    perm_intr: dict[str, Any],
+    tool_call_id: Any,
+    start: datetime,
+    end: datetime,
+    mode: str,
+) -> SpanSpec:
+    intr_input = (
+        perm_intr.get("message")
+        or perm_intr.get("ask_summary")
+        or perm_intr.get("interrupt_id")
+        or ""
+    )
+    intr_output = {
+        k: perm_intr.get(k)
+        for k in ("approved", "auto_confirm", "feedback")
+        if k in perm_intr
+    }
+    return SpanSpec(
+        name=name,
+        role="interrupt",
+        span_id=span_id_of(trace_id, step_idx, suffix),
+        start_ts=start.isoformat(),
+        end_ts=end.isoformat(),
+        parent=parent,
+        attributes={
+            **shared,
+            "langfuse.observation.type": "span",
+            "langfuse.observation.input": sanitize(intr_input, mode),
+            "langfuse.observation.output": sanitize(intr_output, mode),
+            "atif.interrupt_id": perm_intr.get("interrupt_id"),
+            "atif.tool_call_id": tool_call_id,
+            "atif.timing_source": "measured:tool_call.extra.permission_interrupt",
+        },
+    )
+
+
+def _expand_root_bounds(plan: list[SpanSpec]) -> datetime | None:
+    root = plan[0]
+    starts = [t for s in plan[1:] if s.role != "subagent" and (t := parse_ts(s.start_ts)) is not None]
+    ends = [t for s in plan[1:] if s.role != "subagent" and (t := parse_ts(s.end_ts)) is not None]
+    root_start = parse_ts(root.start_ts)
+    root_end = parse_ts(root.end_ts)
+    if starts:
+        min_start = min(starts)
+        if root_start is None or min_start < root_start:
+            root_start = min_start
+    if ends:
+        max_end = max(ends)
+        if root_end is None or max_end > root_end:
+            root_end = max_end
+    if root_start is not None:
+        root.start_ts = root_start.isoformat()
+    if root_end is not None:
+        root.end_ts = root_end.isoformat()
+    return root_start
+
+
 # ---------- 计划构造 ----------
 
 def build_span_plan(trial, mode: str = "structural",
@@ -228,6 +354,10 @@ def build_span_plan(trial, mode: str = "structural",
     for i, step in enumerate(steps):
         if not (step.source == "agent" and (step.model_name or step.metrics)):
             windows.append(None)
+            continue
+        explicit = _explicit_llm_window(step)
+        if explicit is not None:
+            windows.append(explicit)
             continue
         ts = parse_ts(step.timestamp)
         next_ts = parse_ts(steps[i + 1].timestamp) if i + 1 < len(steps) else None
@@ -244,6 +374,13 @@ def build_span_plan(trial, mode: str = "structural",
             start = end = None
             source = "unknown"
         windows.append((start, end, dur_ms, source))
+
+    active_windows = [w for w in windows if w is not None]
+    if active_windows and all(
+        w[3] == "measured:step.extra.llm_start_end" for w in active_windows
+    ):
+        semantics = "explicit"
+        timing_stats = {"votes": 0}
 
     gen_starts = [w[0] for w in windows if w and w[0] is not None]
     gen_ends = [w[1] for w in windows if w and w[1] is not None]
@@ -341,6 +478,12 @@ def build_span_plan(trial, mode: str = "structural",
                 gen_attrs["atif.cost_usd"] = metrics["cost_usd"]
             if step.reasoning_content:
                 gen_attrs["atif.reasoning"] = sanitize(step.reasoning_content, mode)
+            llm_stream = step.extra.get("llm_stream") if isinstance(step.extra, dict) else None
+            if isinstance(llm_stream, dict):
+                gen_attrs["atif.llm_stream"] = sanitize(llm_stream, mode)
+                stream_start = llm_stream.get("stream_start_time")
+                if isinstance(stream_start, str) and stream_start:
+                    gen_attrs["langfuse.observation.completion_start_time"] = stream_start
 
             gen_idx = len(plan)
             plan.append(SpanSpec(
@@ -350,8 +493,40 @@ def build_span_plan(trial, mode: str = "structural",
                 end_ts=end.isoformat() if end else None,
                 parent=0,
             ))
+            r_win = _explicit_reasoning_window(step)
+            if r_win is not None:
+                plan.append(SpanSpec(
+                    name="reasoning", role="reasoning",
+                    span_id=span_id_of(trace_id, i, "reasoning"),
+                    start_ts=r_win[0].isoformat(),
+                    end_ts=r_win[1].isoformat(),
+                    parent=gen_idx,
+                    attributes={
+                        **shared,
+                        "langfuse.observation.type": "span",
+                        "langfuse.observation.output": sanitize(step.reasoning_content or "", mode),
+                        "atif.timing_source": "measured:step.extra.reasoning_start_end",
+                    },
+                ))
 
         for k, call in enumerate(step.tool_calls or []):
+            call_extra = call.get("extra") if isinstance(call.get("extra"), dict) else {}
+            perm_intr = call_extra.get("permission_interrupt")
+            if (i_win := _interrupt_window(perm_intr)) is not None:
+                plan.append(_build_interrupt_spec(
+                    trace_id=trace_id,
+                    step_idx=i,
+                    suffix=f"interrupt.{k}",
+                    name=f"interrupt.{call.get('function_name') or 'tool'}",
+                    parent=gen_idx if gen_idx is not None else 0,
+                    shared=shared,
+                    perm_intr=perm_intr,
+                    tool_call_id=call.get("tool_call_id"),
+                    start=i_win[0],
+                    end=i_win[1],
+                    mode=mode,
+                ))
+
             tool_attrs: dict[str, Any] = {
                 **shared,
                 "langfuse.observation.input": sanitize(call.get("arguments"), mode),
@@ -360,7 +535,11 @@ def build_span_plan(trial, mode: str = "structural",
                 "atif.tool_call_id": call.get("tool_call_id"),
                 "atif.model_name": step.model_name,
             }
-            if window is not None and window[3].startswith("measured"):
+            explicit_tool = _explicit_tool_window(step, call)
+            if explicit_tool is not None:
+                tool_start, tool_end = explicit_tool
+                tool_attrs["atif.timing_source"] = "measured:tool_call.extra"
+            elif window is not None and window[3].startswith("measured"):
                 # 模型调用结束后才有工具执行，上界是下一次调用的起点
                 tool_start = window[1]
                 tool_end = _next_window_start(windows, i) or window[1]
@@ -380,6 +559,25 @@ def build_span_plan(trial, mode: str = "structural",
                 end_ts=tool_end.isoformat() if tool_end else None,
                 parent=gen_idx if gen_idx is not None else 0,
             ))
+
+        unmatched = step.extra.get("permission_interrupts") if isinstance(step.extra, dict) else None
+        if isinstance(unmatched, list):
+            for m, perm_intr in enumerate(unmatched):
+                if (i_win := _interrupt_window(perm_intr)) is None:
+                    continue
+                plan.append(_build_interrupt_spec(
+                    trace_id=trace_id,
+                    step_idx=i,
+                    suffix=f"interrupt.unmatched.{m}",
+                    name="interrupt.rejected",
+                    parent=gen_idx if gen_idx is not None else 0,
+                    shared=shared,
+                    perm_intr=perm_intr,
+                    tool_call_id=None,
+                    start=i_win[0],
+                    end=i_win[1],
+                    mode=mode,
+                ))
 
     _attach_trial_error(plan, trial)
 
@@ -405,7 +603,8 @@ def build_span_plan(trial, mode: str = "structural",
             parent=0,
         ))
 
-    _normalize(plan, root_start or EPOCH)
+    expanded_start = _expand_root_bounds(plan)
+    _normalize(plan, expanded_start or root_start or EPOCH)
     return plan
 
 

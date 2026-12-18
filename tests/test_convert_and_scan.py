@@ -476,3 +476,159 @@ def test_backfill_carries_trace_timestamp(monkeypatch, trial):
 
     assert sent[0]["timestamp"] == ts
     assert sent[0]["traceId"] == "t1"
+
+
+def test_explicit_llm_and_tool_timestamps_override_ambiguous_voting(tmp_path: Path):
+    trial_dir = tmp_path / "task-otel__jiuwenswarm__deepseek__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    steps = [
+        {"step_id": 1, "source": "user", "timestamp": _iso(0.0), "message": "go"},
+        {
+            "step_id": 2,
+            "source": "agent",
+            "timestamp": _iso(1.0),
+            "model_name": "deepseek-v4.1-flash",
+            "message": "calling bash",
+            "tool_calls": [
+                {
+                    "tool_call_id": "c1",
+                    "function_name": "bash",
+                    "arguments": {"command": "ls"},
+                    "extra": {"start_time": _iso(3.5), "end_time": _iso(3.6), "duration_ms": 100.0},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "c1", "content": "ok"}]},
+            "metrics": {"prompt_tokens": 100, "completion_tokens": 20, "extra": {"total_latency_ms": 1990.0}},
+            "extra": {"llm_start_time": _iso(1.0), "llm_end_time": _iso(3.0), "llm_duration_ms": 2000.0},
+        },
+        {
+            "step_id": 3,
+            "source": "agent",
+            "timestamp": _iso(9.0),
+            "model_name": "deepseek-v4.1-flash",
+            "message": "next",
+            "tool_calls": [
+                {
+                    "tool_call_id": "c2",
+                    "function_name": "read_file",
+                    "arguments": {"file_path": "/a"},
+                    "extra": {"start_time": _iso(10.5), "end_time": _iso(10.7), "duration_ms": 200.0},
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "c2", "content": "data"}]},
+            "metrics": {"prompt_tokens": 120, "completion_tokens": 15},
+            "extra": {"llm_start_time": _iso(9.0), "llm_end_time": _iso(10.0), "llm_duration_ms": 1000.0},
+        },
+        {
+            "step_id": 4,
+            "source": "agent",
+            "timestamp": _iso(11.0),
+            "model_name": "deepseek-v4.1-flash",
+            "message": "done",
+            "metrics": {"prompt_tokens": 140, "completion_tokens": 10},
+            "extra": {"llm_start_time": _iso(11.0), "llm_end_time": _iso(13.5), "llm_duration_ms": 2500.0},
+        },
+    ]
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.7",
+        "session_id": "sess-explicit",
+        "agent": {"name": "jiuwenswarm", "version": "0.2.10", "model_name": "deepseek-v4.1-flash"},
+        "steps": steps,
+        "final_metrics": {"total_prompt_tokens": 360, "total_completion_tokens": 45, "total_steps": 4},
+    }), encoding="utf-8")
+
+    rec = scan.load_trial(trial_dir, run_id_hint="run-otel")
+    plan = planmod.build_span_plan(rec, mode="full", run_name="run-otel")
+    stats = planmod.plan_stats(plan)
+
+    assert plan[0].attributes["atif.timing_semantics"] == "explicit"
+    assert stats["outside_root"] == 0
+    assert stats["negative"] == 0
+    assert stats["root_s"] == pytest.approx(13.5)
+
+    gens = [s for s in plan if s.role == "generation"]
+    assert [s.attributes["atif.duration_ms"] for s in gens] == [2000.0, 1000.0, 2500.0]
+    assert stats["durations"]["generation"] == pytest.approx(5.5)
+    assert stats["durations"]["tool"] == pytest.approx(0.3)
+
+    tools = [s for s in plan if s.role == "tool"]
+    assert all(t.attributes["atif.timing_source"] == "measured:tool_call.extra" for t in tools)
+
+
+def test_explicit_reasoning_stream_and_permission_interrupt_spans(tmp_path: Path):
+    trial_dir = tmp_path / "task-rich__jiuwenswarm__deepseek__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    steps = [
+        {"step_id": 1, "source": "user", "timestamp": _iso(0.0), "message": "go"},
+        {
+            "step_id": 2,
+            "source": "agent",
+            "timestamp": _iso(1.0),
+            "model_name": "deepseek-v4.1-flash",
+            "message": "",
+            "reasoning_content": "thinking carefully",
+            "tool_calls": [
+                {
+                    "tool_call_id": "c1",
+                    "function_name": "bash",
+                    "arguments": {"command": "ls"},
+                    "extra": {
+                        "start_time": _iso(3.5),
+                        "end_time": _iso(3.7),
+                        "duration_ms": 200.0,
+                        "permission_interrupt": {
+                            "interrupt_id": "intr_1",
+                            "approved": True,
+                            "auto_confirm": False,
+                            "feedback": "",
+                            "prev_end_time": _iso(3.0),
+                            "resumed_at": _iso(3.4),
+                            "wait_before_resume_ms": 400.0,
+                            "message": "Need approval",
+                        },
+                    },
+                }
+            ],
+            "observation": {"results": [{"source_call_id": "c1", "content": "ok"}]},
+            "metrics": {"prompt_tokens": 100, "completion_tokens": 20},
+            "extra": {
+                "llm_start_time": _iso(1.0),
+                "llm_end_time": _iso(3.0),
+                "llm_duration_ms": 2000.0,
+                "reasoning_start_time": _iso(1.4),
+                "reasoning_end_time": _iso(2.2),
+                "reasoning_duration_ms": 800.0,
+                "llm_stream": {
+                    "ttft_ms": 400.0,
+                    "stream_start_time": _iso(1.4),
+                    "stream_end_time": _iso(2.99),
+                    "frame_count": 10,
+                    "phases": [],
+                },
+            },
+        },
+    ]
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.7",
+        "session_id": "sess-rich",
+        "agent": {"name": "jiuwenswarm", "version": "0.2.10", "model_name": "deepseek-v4.1-flash"},
+        "steps": steps,
+    }), encoding="utf-8")
+
+    rec = scan.load_trial(trial_dir, run_id_hint="run-rich")
+    plan = planmod.build_span_plan(rec, mode="full", run_name="run-rich")
+
+    gen = next(s for s in plan if s.role == "generation")
+    assert gen.attributes["langfuse.observation.completion_start_time"] == _iso(1.4)
+    assert gen.attributes["atif.llm_stream"]["ttft_ms"] == 400.0
+
+    reason = next(s for s in plan if s.role == "reasoning")
+    assert reason.name == "reasoning"
+    assert plan[reason.parent] is gen
+    assert planmod._duration_s(reason) == pytest.approx(0.8)
+
+    intr = next(s for s in plan if s.role == "interrupt")
+    assert intr.name == "interrupt.bash"
+    assert plan[intr.parent] is gen
+    assert intr.attributes["atif.interrupt_id"] == "intr_1"
+    assert planmod._duration_s(intr) == pytest.approx(0.4)
