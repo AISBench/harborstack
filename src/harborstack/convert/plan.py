@@ -605,7 +605,233 @@ def build_span_plan(trial, mode: str = "structural",
 
     expanded_start = _expand_root_bounds(plan)
     _normalize(plan, expanded_start or root_start or EPOCH)
+    breakdown = compute_timing_breakdown(plan)
+    if breakdown is not None:
+        plan[0].name = breakdown["root_label"]
+        plan[0].attributes["langfuse.trace.metadata.timing_summary"] = breakdown["summary_text"]
+        plan[0].attributes["langfuse.trace.metadata.timing_breakdown"] = {
+            k: breakdown[k]
+            for k in ("total_ms", "total_s", "root_start_time", "root_end_time",
+                      "by_role", "categories", "sub_categories")
+        }
     return plan
+
+
+_MIN_SEGMENT_S = 0.0005
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    valid = sorted((s, e) for s, e in intervals if e > s)
+    if not valid:
+        return []
+    merged: list[tuple[float, float]] = [valid[0]]
+    for start, end in valid[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _subtract_intervals(
+    base: list[tuple[float, float]],
+    covered: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    merged_cov = _merge_intervals(covered)
+    result: list[tuple[float, float]] = []
+    for b_start, b_end in _merge_intervals(base):
+        cursor = b_start
+        for c_start, c_end in merged_cov:
+            if c_end <= cursor:
+                continue
+            if c_start >= b_end:
+                break
+            if c_start - cursor >= _MIN_SEGMENT_S:
+                result.append((cursor, min(c_start, b_end)))
+            cursor = max(cursor, c_end)
+            if cursor >= b_end:
+                break
+        if b_end - cursor >= _MIN_SEGMENT_S:
+            result.append((cursor, b_end))
+    return result
+
+
+def _interval_sum(intervals: list[tuple[float, float]]) -> float:
+    return sum(end - start for start, end in intervals if end > start)
+
+
+def _format_segment(start_s: float, end_s: float, root_start: datetime) -> dict[str, Any]:
+    return {
+        "range": f"+{start_s:.2f}s~+{end_s:.2f}s ({end_s - start_s:.2f}s)",
+        "start_offset_s": round(start_s, 3),
+        "end_offset_s": round(end_s, 3),
+        "duration_ms": round((end_s - start_s) * 1000.0, 3),
+        "start_time": (root_start + timedelta(seconds=start_s)).isoformat(),
+        "end_time": (root_start + timedelta(seconds=end_s)).isoformat(),
+    }
+
+
+def _format_root_label(
+    categories: dict[str, dict[str, Any]],
+    overhead: dict[str, Any] | None,
+) -> str:
+    non_overhead = [
+        (name, entry) for name, entry in categories.items()
+        if name != "overhead" and entry.get("duration_ms", 0.0) > 0
+    ]
+    non_overhead.sort(key=lambda item: (item[0] != "llm", -float(item[1]["duration_ms"])))
+    parts: list[str] = []
+    for name, entry in non_overhead[:4]:
+        parts.append(f"{name} {entry['pct']:.1f}%")
+    if len(non_overhead) > 4:
+        other_pct = sum(float(entry["pct"]) for _, entry in non_overhead[4:])
+        if other_pct >= 0.1:
+            parts.append(f"other {other_pct:.1f}%")
+    if overhead and float(overhead.get("pct", 0.0)) >= 0.1:
+        parts.append(f"overhead {overhead['pct']:.1f}%")
+    return f"trial [{' | '.join(parts)}]" if parts else "trial"
+
+
+def _format_timing_summary(
+    total_s: float,
+    categories: dict[str, dict[str, Any]],
+    overhead: dict[str, Any] | None,
+    sub_categories: dict[str, dict[str, Any]],
+) -> str:
+    lines: list[str] = []
+    ordered = [
+        (name, entry) for name, entry in categories.items()
+        if name != "overhead" and entry.get("duration_ms", 0.0) > 0
+    ]
+    ordered.sort(key=lambda item: (item[0] != "llm", -float(item[1]["duration_ms"])))
+    if overhead and float(overhead.get("duration_ms", 0.0)) > 0:
+        ordered.append(("overhead", overhead))
+    for name, entry in ordered:
+        secs = float(entry["duration_ms"]) / 1000.0
+        segs = ", ".join(s["range"] for s in entry.get("segments") or [])
+        lines.append(f"{name}: {entry['pct']:.1f}% ({secs:.2f}s/{total_s:.2f}s, {entry['count']}x) | {segs}")
+    for name, entry in sub_categories.items():
+        if float(entry.get("duration_ms", 0.0)) <= 0:
+            continue
+        secs = float(entry["duration_ms"]) / 1000.0
+        segs = ", ".join(s["range"] for s in entry.get("segments") or [])
+        sub_note = f"占总 {entry['pct_of_total']:.1f}%"
+        if entry.get("pct_of_llm") is not None:
+            sub_note += f", 占llm {entry['pct_of_llm']:.1f}%"
+        lines.append(f"[{name} 子项]: {sub_note} ({secs:.2f}s, {entry['count']}x) | {segs}")
+    return "\n".join(lines)
+
+
+def _clip_interval(spec: SpanSpec, root_start: datetime, root_s: float) -> tuple[float, float] | None:
+    s = parse_ts(spec.start_ts)
+    e = parse_ts(spec.end_ts)
+    if s is None or e is None or e <= s:
+        return None
+    start_off = max(0.0, (s - root_start).total_seconds())
+    end_off = min(root_s, (e - root_start).total_seconds())
+    return (start_off, end_off) if end_off > start_off else None
+
+
+def _build_bucket_entry(
+    intervals: list[tuple[float, float]],
+    root_start: datetime,
+    root_s: float,
+    *,
+    count: int,
+) -> dict[str, Any]:
+    merged = _merge_intervals(intervals)
+    raw_s = _interval_sum(intervals)
+    wall_s = _interval_sum(merged)
+    entry: dict[str, Any] = {
+        "count": count,
+        "duration_ms": round(wall_s * 1000.0, 3),
+        "pct": round(wall_s / root_s * 100.0, 1),
+        "segments": [_format_segment(s, e, root_start) for s, e in merged],
+    }
+    if abs(raw_s - wall_s) >= _MIN_SEGMENT_S:
+        entry["raw_duration_ms"] = round(raw_s * 1000.0, 3)
+    return entry
+
+
+def compute_timing_breakdown(plan: list[SpanSpec]) -> dict[str, Any] | None:
+    """按 Span 角色/名称聚合耗时占比及各段起止时间，兼容并行调用区间去重。"""
+    if not plan:
+        return None
+    root = plan[0]
+    root_start = parse_ts(root.start_ts)
+    root_end = parse_ts(root.end_ts)
+    if root_start is None or root_end is None:
+        return None
+    root_s = (root_end - root_start).total_seconds()
+    if root_s <= 0:
+        return None
+
+    primary_intervals: dict[str, list[tuple[float, float]]] = {}
+    role_intervals: dict[str, list[tuple[float, float]]] = {}
+    sub_intervals: dict[str, list[tuple[float, float]]] = {}
+
+    for spec in plan[1:]:
+        iv = _clip_interval(spec, root_start, root_s)
+        if iv is None:
+            continue
+        if spec.role == "generation":
+            primary_intervals.setdefault("llm", []).append(iv)
+            role_intervals.setdefault("llm", []).append(iv)
+        elif spec.role == "tool":
+            cat = spec.name or "tool.unknown"
+            primary_intervals.setdefault(cat, []).append(iv)
+            role_intervals.setdefault("tool", []).append(iv)
+        elif spec.role == "interrupt":
+            cat = spec.name or "interrupt.unknown"
+            primary_intervals.setdefault(cat, []).append(iv)
+            role_intervals.setdefault("interrupt", []).append(iv)
+        elif spec.role == "reasoning":
+            sub_intervals.setdefault("reasoning", []).append(iv)
+
+    categories: dict[str, dict[str, Any]] = {
+        name: _build_bucket_entry(ivs, root_start, root_s, count=len(ivs))
+        for name, ivs in primary_intervals.items()
+    }
+    by_role: dict[str, dict[str, Any]] = {
+        role: _build_bucket_entry(ivs, root_start, root_s, count=len(ivs))
+        for role, ivs in role_intervals.items()
+    }
+
+    all_primary = _merge_intervals([iv for ivs in primary_intervals.values() for iv in ivs])
+    overhead_ivs = _subtract_intervals([(0.0, root_s)], all_primary)
+    overhead_entry: dict[str, Any] | None = None
+    if overhead_ivs:
+        overhead_entry = _build_bucket_entry(
+            overhead_ivs, root_start, root_s, count=len(overhead_ivs))
+        categories["overhead"] = overhead_entry
+        by_role["overhead"] = overhead_entry
+
+    llm_wall_s = (by_role["llm"]["duration_ms"] / 1000.0) if "llm" in by_role else 0.0
+    sub_categories: dict[str, dict[str, Any]] = {}
+    for name, ivs in sub_intervals.items():
+        merged = _merge_intervals(ivs)
+        wall_s = _interval_sum(merged)
+        sub_entry: dict[str, Any] = {
+            "count": len(ivs),
+            "duration_ms": round(wall_s * 1000.0, 3),
+            "pct_of_total": round(wall_s / root_s * 100.0, 1),
+            "pct_of_llm": round(wall_s / llm_wall_s * 100.0, 1) if (name == "reasoning" and llm_wall_s > 0) else None,
+            "segments": [_format_segment(s, e, root_start) for s, e in merged],
+        }
+        sub_categories[name] = sub_entry
+
+    return {
+        "total_ms": round(root_s * 1000.0, 3),
+        "total_s": round(root_s, 3),
+        "root_start_time": root_start.isoformat(),
+        "root_end_time": root_end.isoformat(),
+        "root_label": _format_root_label(categories, overhead_entry),
+        "summary_text": _format_timing_summary(root_s, categories, overhead_entry, sub_categories),
+        "by_role": by_role,
+        "categories": categories,
+        "sub_categories": sub_categories,
+    }
 
 
 def _normalize(plan: list[SpanSpec], fallback: datetime) -> None:

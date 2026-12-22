@@ -349,11 +349,13 @@ def run_display(cfg: dict, run_dir: str | None = None, dry_run: bool = False,
             try:
                 ids = exporter.send(plan)
                 exporter.flush()
+                breakdown = planmod.compute_timing_breakdown(plan)
                 entry["scores"] = [
                     {"name": name, "status": status, "detail": detail}
                     for name, status, detail in scoresmod.backfill(
                         host, public_key, secret_key, ids, rec,
-                        timestamp=plan[0].start_ts)
+                        timestamp=plan[0].start_ts,
+                        breakdown=breakdown)
                 ]
                 entry["reconcile"]["reward_match"] = _reward_match(
                     [(s["name"], s["status"], s["detail"]) for s in entry["scores"]])

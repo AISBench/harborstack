@@ -632,3 +632,213 @@ def test_explicit_reasoning_stream_and_permission_interrupt_spans(tmp_path: Path
     assert plan[intr.parent] is gen
     assert intr.attributes["atif.interrupt_id"] == "intr_1"
     assert planmod._duration_s(intr) == pytest.approx(0.4)
+
+
+# ---------------- 时间占比分解 ----------------
+
+def test_timing_breakdown_root_label_metadata_and_segments(tmp_path: Path):
+    trial_dir = tmp_path / "task-bd__jiuwenswarm__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    steps = [
+        {"step_id": 1, "source": "user", "timestamp": _iso(0.0), "message": "go"},
+        {
+            "step_id": 2,
+            "source": "agent",
+            "model_name": "deepseek-v4.1-flash",
+            "message": "done",
+            "tool_calls": [
+                {
+                    "tool_call_id": "c1",
+                    "function_name": "bash",
+                    "arguments": {"command": "ls"},
+                    "extra": {
+                        "start_time": _iso(3.6),
+                        "end_time": _iso(6.6),
+                        "duration_ms": 3000.0,
+                        "permission_interrupt": {
+                            "interrupt_id": "intr_1",
+                            "approved": True,
+                            "prev_end_time": _iso(3.0),
+                            "resumed_at": _iso(3.4),
+                            "wait_before_resume_ms": 400.0,
+                        },
+                    },
+                },
+                {
+                    "tool_call_id": "c2",
+                    "function_name": "write_file",
+                    "arguments": {"file_path": "/app/a.py", "content": "x"},
+                    "extra": {
+                        "start_time": _iso(7.0),
+                        "end_time": _iso(8.0),
+                        "duration_ms": 1000.0,
+                    },
+                },
+            ],
+            "observation": {"results": [
+                {"source_call_id": "c1", "content": "ok"},
+                {"source_call_id": "c2", "content": "ok"},
+            ]},
+            "metrics": {"prompt_tokens": 10, "completion_tokens": 5},
+            "extra": {
+                "llm_start_time": _iso(1.0),
+                "llm_end_time": _iso(3.0),
+                "llm_duration_ms": 2000.0,
+                "reasoning_start_time": _iso(1.5),
+                "reasoning_end_time": _iso(2.5),
+                "reasoning_duration_ms": 1000.0,
+            },
+        },
+    ]
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.7",
+        "session_id": "sess-bd",
+        "agent": {"name": "jiuwenswarm", "version": "0.2.10", "model_name": "deepseek-v4.1-flash"},
+        "steps": steps,
+    }), encoding="utf-8")
+
+    rec = scan.load_trial(trial_dir, run_id_hint="run-bd")
+    plan = planmod.build_span_plan(rec, mode="full", run_name="run-bd")
+    root = plan[0]
+
+    assert root.name.startswith("trial [")
+    assert "llm 25.0%" in root.name
+    assert "tool.bash 37.5%" in root.name
+    assert "tool.write_file 12.5%" in root.name
+    assert "interrupt.bash 5.0%" in root.name
+    assert "overhead 20.0%" in root.name
+
+    bd = root.attributes["langfuse.trace.metadata.timing_breakdown"]
+    assert bd["total_s"] == pytest.approx(8.0)
+    assert sum(v["pct"] for v in bd["categories"].values()) == pytest.approx(100.0)
+    assert bd["sub_categories"]["reasoning"]["pct_of_total"] == pytest.approx(12.5)
+    assert bd["sub_categories"]["reasoning"]["pct_of_llm"] == pytest.approx(50.0)
+    for seg in bd["categories"]["llm"]["segments"]:
+        assert seg["range"] and seg["start_time"] and seg["end_time"]
+    summary = root.attributes["langfuse.trace.metadata.timing_summary"]
+    assert "llm: 25.0%" in summary
+    assert "[reasoning 子项]" in summary
+
+
+def test_timing_breakdown_merges_overlapping_parallel_tools(tmp_path: Path):
+    trial_dir = tmp_path / "task-par__jiuwenswarm__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    steps = [
+        {
+            "step_id": 1,
+            "source": "agent",
+            "model_name": "deepseek-v4.1-flash",
+            "message": "run",
+            "tool_calls": [
+                {
+                    "tool_call_id": "t1",
+                    "function_name": "bash",
+                    "arguments": {"command": "a"},
+                    "extra": {"start_time": _iso(2.0), "end_time": _iso(6.0), "duration_ms": 4000.0},
+                },
+                {
+                    "tool_call_id": "t2",
+                    "function_name": "bash",
+                    "arguments": {"command": "b"},
+                    "extra": {"start_time": _iso(4.0), "end_time": _iso(8.0), "duration_ms": 4000.0},
+                },
+            ],
+            "metrics": {"prompt_tokens": 1, "completion_tokens": 1},
+            "extra": {"llm_start_time": _iso(0.0), "llm_end_time": _iso(2.0), "llm_duration_ms": 2000.0},
+        },
+    ]
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.7",
+        "session_id": "sess-par",
+        "agent": {"name": "jiuwenswarm", "version": "0.2.10", "model_name": "deepseek-v4.1-flash"},
+        "steps": steps,
+    }), encoding="utf-8")
+
+    plan = planmod.build_span_plan(scan.load_trial(trial_dir, run_id_hint="run-par"))
+    bd = plan[0].attributes["langfuse.trace.metadata.timing_breakdown"]
+    assert bd["total_s"] == pytest.approx(8.0)
+    assert bd["categories"]["tool.bash"]["duration_ms"] == pytest.approx(6000.0)
+    assert bd["categories"]["tool.bash"]["raw_duration_ms"] == pytest.approx(8000.0)
+    assert bd["categories"]["tool.bash"]["pct"] == pytest.approx(75.0)
+    assert sum(v["pct"] for v in bd["categories"].values()) == pytest.approx(100.0)
+
+
+def test_timing_breakdown_skipped_when_root_zero_duration(tmp_path: Path):
+    trial = scan.load_trial(_make_trial(tmp_path, specs=[
+        {"source": "user", "at": None, "message": "no ts"},
+        {"source": "agent", "at": None, "dur_ms": 0, "tools": ["bash"]},
+    ]))
+    plan = planmod.build_span_plan(trial)
+    assert plan[0].name == "trial"
+    assert "langfuse.trace.metadata.timing_breakdown" not in plan[0].attributes
+    assert "langfuse.trace.metadata.timing_summary" not in plan[0].attributes
+
+
+def test_score_items_with_timing_breakdown_and_backward_compat(tmp_path: Path):
+    from harborstack.convert import scores as scoresmod
+
+    trial_dir = tmp_path / "task-sc__jiuwenswarm__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    (trial_dir / "verifier").mkdir()
+    (trial_dir / "verifier" / "reward.txt").write_text("1.0", encoding="utf-8")
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.7",
+        "session_id": "sess-sc",
+        "agent": {"name": "jiuwenswarm", "version": "0.2.10", "model_name": "deepseek-v4.1-flash"},
+        "steps": [
+            {"step_id": 1, "source": "user", "timestamp": _iso(0.0), "message": "go"},
+            {
+                "step_id": 2,
+                "source": "agent",
+                "model_name": "deepseek-v4.1-flash",
+                "message": "done",
+                "tool_calls": [{
+                    "tool_call_id": "c1",
+                    "function_name": "bash",
+                    "arguments": {"command": "ls"},
+                    "extra": {
+                        "start_time": _iso(4.0),
+                        "end_time": _iso(6.0),
+                        "duration_ms": 2000.0,
+                        "permission_interrupt": {
+                            "interrupt_id": "intr_1",
+                            "approved": True,
+                            "prev_end_time": _iso(3.0),
+                            "resumed_at": _iso(3.5),
+                            "wait_before_resume_ms": 500.0,
+                        },
+                    },
+                }],
+                "metrics": {"prompt_tokens": 10, "completion_tokens": 5},
+                "extra": {
+                    "llm_start_time": _iso(1.0),
+                    "llm_end_time": _iso(3.0),
+                    "llm_duration_ms": 2000.0,
+                    "reasoning_start_time": _iso(1.5),
+                    "reasoning_end_time": _iso(2.0),
+                    "reasoning_duration_ms": 500.0,
+                },
+            },
+        ],
+    }), encoding="utf-8")
+
+    rec = scan.load_trial(trial_dir, run_id_hint="run-sc")
+    assert [i["name"] for i in scoresmod.score_items(rec)] == ["reward"]
+
+    plan = planmod.build_span_plan(rec)
+    bd = planmod.compute_timing_breakdown(plan)
+    items = {i["name"]: i for i in scoresmod.score_items(rec, breakdown=bd)}
+    for expected_name in (
+        "reward",
+        "time_pct.llm",
+        "time_pct.tool",
+        "time_pct.tool.bash",
+        "time_pct.interrupt",
+        "time_pct.interrupt.bash",
+        "time_pct.overhead",
+        "time_pct.reasoning",
+    ):
+        assert expected_name in items
+    assert items["time_pct.llm"]["value"] == pytest.approx(33.3)
+    assert "+1.00s~+3.00s" in items["time_pct.llm"]["comment"]
+    assert "占llm 25.0%" in items["time_pct.reasoning"]["comment"]
