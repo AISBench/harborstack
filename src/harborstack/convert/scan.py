@@ -53,6 +53,10 @@ class TrialRecord:
     reward_details: dict[str, float]
     phenotypes: list[str]
     exception: dict[str, Any] | None = None
+    missing_trajectory: bool = False
+    started_at: str | None = None
+    finished_at: str | None = None
+    lifecycle_phases: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 class ScanError(Exception):
@@ -162,10 +166,29 @@ def _parse_dir_name(name: str) -> dict[str, str]:
 
 
 def _meta_from_result(result: dict[str, Any]) -> dict[str, Any]:
-    agent = result.get("agent_name") or (result.get("agent") or {}).get("name")
-    model = result.get("model_name") or (result.get("agent") or {}).get("model_name")
-    task = (result.get("task_name") or result.get("task_id")
-            or (result.get("task") or {}).get("name"))
+    agent_info = result.get("agent_info") if isinstance(result.get("agent_info"), dict) else {}
+    cfg_agent = (result.get("config") or {}).get("agent") if isinstance(result.get("config"), dict) else {}
+    if not isinstance(cfg_agent, dict):
+        cfg_agent = {}
+    agent = (
+        result.get("agent_name")
+        or (result.get("agent") or {}).get("name")
+        or agent_info.get("name")
+        or cfg_agent.get("name")
+    )
+    model_info = agent_info.get("model_info") if isinstance(agent_info.get("model_info"), dict) else {}
+    model = (
+        result.get("model_name")
+        or (result.get("agent") or {}).get("model_name")
+        or model_info.get("name")
+        or cfg_agent.get("model_name")
+    )
+    raw_task_id = result.get("task_id")
+    task = (
+        result.get("task_name")
+        or (raw_task_id if isinstance(raw_task_id, str) else None)
+        or (result.get("task") or {}).get("name")
+    )
     run_id = result.get("run_id") or result.get("job_id")
     res = (result.get("result") or result.get("trial_result")
            or result.get("verifier_result") or {})
@@ -174,6 +197,25 @@ def _meta_from_result(result: dict[str, Any]) -> dict[str, Any]:
         reward = result.get("reward")
     return {"agent_name": agent, "model_name": model, "task_id": task,
             "run_id": run_id, "reward": reward}
+
+
+_LIFECYCLE_KEYS = ("environment_setup", "agent_setup", "agent_execution", "verifier")
+
+
+def _lifecycle_phases(result: dict[str, Any]) -> dict[str, dict[str, str]]:
+    phases: dict[str, dict[str, str]] = {}
+    for key in _LIFECYCLE_KEYS:
+        raw = result.get(key)
+        if not isinstance(raw, dict):
+            continue
+        entry: dict[str, str] = {}
+        for field_name in ("started_at", "finished_at"):
+            val = raw.get(field_name)
+            if isinstance(val, str) and val:
+                entry[field_name] = val
+        if entry:
+            phases[key] = entry
+    return phases
 
 
 # ---------- 内容兼容 ----------
@@ -355,19 +397,90 @@ def load_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialRecord:
     )
 
 
+def load_exception_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialRecord | None:
+    """缺少 ``agent/trajectory.json`` 但 ``result.json`` 含 ``exception_info`` 时构造兜底记录。"""
+    trial_dir = Path(trial_dir)
+    result = _read_result(trial_dir)
+    exc_info = result.get("exception_info")
+    if not isinstance(exc_info, dict) or not exc_info:
+        return None
+
+    base = _parse_dir_name(trial_dir.name)
+    from_result = _meta_from_result(result)
+    task_id = from_result.get("task_id") or base["task_id"]
+    agent_name = from_result.get("agent_name") or base["agent_name"]
+    model_name = from_result.get("model_name") or base["model_name"]
+    run_id = (from_result.get("run_id") or run_id_hint
+              or trial_dir.parent.name or "unknown-run")
+
+    reward, details = load_reward(trial_dir)
+    if reward is None and from_result.get("reward") is not None:
+        try:
+            reward = float(from_result["reward"])
+        except (TypeError, ValueError):
+            reward = None
+    if not details:
+        details = load_reward_details(trial_dir)
+
+    occurred_at = exc_info.get("occurred_at") if isinstance(exc_info.get("occurred_at"), str) else None
+    started_at = result.get("started_at") if isinstance(result.get("started_at"), str) else occurred_at
+    finished_at = result.get("finished_at") if isinstance(result.get("finished_at"), str) else occurred_at
+
+    kind = str(exc_info.get("exception_type") or "Exception")
+    message = str(exc_info.get("exception_message") or "")
+    summary = f"{kind}: {message}" if message else kind
+    tb = exc_info.get("exception_traceback")
+    if isinstance(tb, str) and tb.strip():
+        final_message = f"{summary}\n\n{tb[-4000:]}"
+    else:
+        final_message = summary
+
+    return TrialRecord(
+        trial_dir=trial_dir,
+        task_id=str(task_id),
+        agent_name=str(agent_name),
+        model_name=str(model_name),
+        attempt=str(base["attempt"]),
+        run_id=str(run_id),
+        session_id=str(result.get("session_id") or trial_dir.name),
+        task_prompt="",
+        final_message=final_message,
+        steps=[],
+        final_metrics={},
+        subagent_trajectories=[],
+        reward=reward,
+        reward_details=details,
+        phenotypes=[str(t) for t in (result.get("phenotypes") or [])],
+        exception=dict(exc_info),
+        missing_trajectory=True,
+        started_at=started_at,
+        finished_at=finished_at,
+        lifecycle_phases=_lifecycle_phases(result),
+    )
+
+
 def load_trials(root: str | Path, trial_filter: str = "all",
                 run_id_hint: str = "", on_skip=None, on_missing=None
                 ) -> tuple[list[TrialRecord], int, list[dict[str, Any]]]:
     """发现并解析全部 Trial，返回 ``(记录, skip 数, 缺文件明细)``。
 
-    skip 只统计「有 trajectory.json 但读不动」；缺 trajectory.json 的 case
-    单独记入 missing 明细，不再静默消失。
+    skip 只统计「有 trajectory.json 但读不动」；缺 trajectory.json 但 result.json
+    含 ``exception_info`` 的 case 会兜底构造为仅含异常信息的 TrialRecord；
+    既无 trajectory.json 也无 exception_info 的 case 记入 missing 明细。
     """
     records: list[TrialRecord] = []
     skipped = 0
     missing: list[dict[str, Any]] = []
     for path in iter_case_dirs(root):
         if not looks_like_trial(path):
+            fallback = load_exception_trial(path, run_id_hint=run_id_hint)
+            if fallback is not None:
+                if trial_filter == "success" and not (fallback.reward is not None and fallback.reward > 0):
+                    continue
+                if trial_filter == "failure" and not (fallback.reward is None or fallback.reward <= 0):
+                    continue
+                records.append(fallback)
+                continue
             entry = missing_entry(path)
             missing.append(entry)
             if on_missing is not None:

@@ -247,10 +247,7 @@ def test_display_report_lists_case_without_atif(tmp_path: Path, run_root: Path, 
     orphan = run_root / "task-b__openjiuwen__openai__1"
     orphan.mkdir()
     (orphan / "result.json").write_text(json.dumps({
-        "exception_info": {
-            "exception_type": "NonZeroAgentExitCodeError",
-            "exception_message": "container exited before agent wrote trajectory",
-        },
+        "trial_name": "task-b__openjiuwen__openai__1",
     }), encoding="utf-8")
 
     cfg = _display_cfg(tmp_path, run_root)
@@ -265,8 +262,38 @@ def test_display_report_lists_case_without_atif(tmp_path: Path, run_root: Path, 
     assert entry["trial"] == "task-b__openjiuwen__openai__1"
     assert entry["kind"] == "missing_atif"
     assert entry["path"] == str(orphan.resolve())
-    assert "NonZeroAgentExitCodeError" in entry["reason"]
+    assert "缺少" in entry["reason"]
     assert result["exit"] == 0, "缺文件的 case 只进报告，不中断也不改变退出码"
+
+
+def test_display_exports_missing_trajectory_with_exception(tmp_path: Path, run_root: Path, healthy):
+    orphan = run_root / "task-b__openjiuwen__openai__1"
+    orphan.mkdir()
+    (orphan / "result.json").write_text(json.dumps({
+        "started_at": "2026-12-22T03:54:13Z",
+        "finished_at": "2026-12-22T04:16:12Z",
+        "exception_info": {
+            "exception_type": "NonZeroAgentExitCodeError",
+            "exception_message": "container exited before agent wrote trajectory",
+            "occurred_at": "2026-12-22T04:16:10Z",
+        },
+    }), encoding="utf-8")
+
+    cfg = _display_cfg(tmp_path, run_root)
+    result = display_cmd.run_display(cfg, run_dir=str(run_root), dry_run=True,
+                                     log=lambda *_: None)
+
+    report = result["report"]
+    assert report["run"]["trials"] == 2
+    assert report["run"]["skipped"] == 0
+    assert report["run"]["missing"] == 0
+    by_id = {t["trial_id"]: t for t in report["trials"]}
+    entry = by_id["task-b__openjiuwen__openai__1"]
+    assert entry["status"] == "agent_error"
+    assert entry["missing_trajectory"] is True
+    assert entry["counts"] == {"events": 1, "generation": 0, "span": 1}
+    assert len(entry["trace"]["id"]) == 32
+    assert "NonZeroAgentExitCodeError" in entry["error"]
 
 
 def test_display_trace_ids_are_stable(tmp_path: Path, run_root: Path, healthy):

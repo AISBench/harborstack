@@ -90,6 +90,7 @@ def to_ns(dt: datetime | None) -> int | None:
 # 按字段存在性探测单步 LLM 耗时，不按 agent 身份分支。
 DURATION_KEYS_MS = (
     "duration_ms",              # ATIF 标准字段
+    "llm_duration_ms",          # jiuwenswarm otel 转换字段
     "total_latency_ms",         # jiuwenswarm
     "llm_stream_duration_ms",   # kimi-cli（位于 step.extra）
     "latency_ms",
@@ -214,6 +215,131 @@ def _derive_system(model_name: str | None) -> str:
     return "unknown"
 
 
+def _explicit_llm_window(step) -> tuple[datetime, datetime, float, str] | None:
+    extra = getattr(step, "extra", None)
+    if not isinstance(extra, dict):
+        return None
+    start = parse_ts(extra.get("llm_start_time"))
+    end = parse_ts(extra.get("llm_end_time"))
+    if start is None or end is None or end < start:
+        return None
+    dur_ms = round((end - start).total_seconds() * 1000.0, 3)
+    return start, end, dur_ms, "measured:step.extra.llm_start_end"
+
+
+def _explicit_reasoning_window(step) -> tuple[datetime, datetime] | None:
+    extra = getattr(step, "extra", None)
+    if not isinstance(extra, dict):
+        return None
+    start = parse_ts(extra.get("reasoning_start_time"))
+    end = parse_ts(extra.get("reasoning_end_time"))
+    if start is None or end is None or end < start:
+        return None
+    return start, end
+
+
+def _explicit_tool_window(step, call: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    holders: list[dict[str, Any]] = []
+    if isinstance(call.get("extra"), dict):
+        holders.append(call["extra"])
+    call_id = call.get("tool_call_id")
+    if call_id:
+        for res in step.observation_results:
+            if res.get("source_call_id") == call_id and isinstance(res.get("extra"), dict):
+                holders.append(res["extra"])
+    for holder in holders:
+        start = parse_ts(holder.get("start_time"))
+        end = parse_ts(holder.get("end_time"))
+        if start is not None and end is not None and end >= start:
+            return start, end
+    return None
+
+
+def _interrupt_window(perm_intr: Any) -> tuple[datetime, datetime] | None:
+    if not isinstance(perm_intr, dict):
+        return None
+    start = parse_ts(perm_intr.get("prev_end_time"))
+    end = parse_ts(perm_intr.get("resumed_at"))
+    if end is None and start is not None:
+        wait_ms = perm_intr.get("wait_before_resume_ms")
+        if isinstance(wait_ms, (int, float)) and not isinstance(wait_ms, bool) and wait_ms >= 0:
+            end = start + timedelta(milliseconds=float(wait_ms))
+    if start is None and end is not None:
+        start = end
+    if end is None and start is not None:
+        end = start
+    if start is None or end is None:
+        return None
+    if end < start:
+        end = start
+    return start, end
+
+
+def _build_interrupt_spec(
+    *,
+    trace_id: int,
+    step_idx: int,
+    suffix: str,
+    name: str,
+    parent: int,
+    shared: dict[str, Any],
+    perm_intr: dict[str, Any],
+    tool_call_id: Any,
+    start: datetime,
+    end: datetime,
+    mode: str,
+) -> SpanSpec:
+    intr_input = (
+        perm_intr.get("message")
+        or perm_intr.get("ask_summary")
+        or perm_intr.get("interrupt_id")
+        or ""
+    )
+    intr_output = {
+        k: perm_intr.get(k)
+        for k in ("approved", "auto_confirm", "feedback")
+        if k in perm_intr
+    }
+    return SpanSpec(
+        name=name,
+        role="interrupt",
+        span_id=span_id_of(trace_id, step_idx, suffix),
+        start_ts=start.isoformat(),
+        end_ts=end.isoformat(),
+        parent=parent,
+        attributes={
+            **shared,
+            "langfuse.observation.type": "span",
+            "langfuse.observation.input": sanitize(intr_input, mode),
+            "langfuse.observation.output": sanitize(intr_output, mode),
+            "atif.interrupt_id": perm_intr.get("interrupt_id"),
+            "atif.tool_call_id": tool_call_id,
+            "atif.timing_source": "measured:tool_call.extra.permission_interrupt",
+        },
+    )
+
+
+def _expand_root_bounds(plan: list[SpanSpec]) -> datetime | None:
+    root = plan[0]
+    starts = [t for s in plan[1:] if s.role != "subagent" and (t := parse_ts(s.start_ts)) is not None]
+    ends = [t for s in plan[1:] if s.role != "subagent" and (t := parse_ts(s.end_ts)) is not None]
+    root_start = parse_ts(root.start_ts)
+    root_end = parse_ts(root.end_ts)
+    if starts:
+        min_start = min(starts)
+        if root_start is None or min_start < root_start:
+            root_start = min_start
+    if ends:
+        max_end = max(ends)
+        if root_end is None or max_end > root_end:
+            root_end = max_end
+    if root_start is not None:
+        root.start_ts = root_start.isoformat()
+    if root_end is not None:
+        root.end_ts = root_end.isoformat()
+    return root_start
+
+
 # ---------- 计划构造 ----------
 
 def build_span_plan(trial, mode: str = "structural",
@@ -228,6 +354,10 @@ def build_span_plan(trial, mode: str = "structural",
     for i, step in enumerate(steps):
         if not (step.source == "agent" and (step.model_name or step.metrics)):
             windows.append(None)
+            continue
+        explicit = _explicit_llm_window(step)
+        if explicit is not None:
+            windows.append(explicit)
             continue
         ts = parse_ts(step.timestamp)
         next_ts = parse_ts(steps[i + 1].timestamp) if i + 1 < len(steps) else None
@@ -245,6 +375,18 @@ def build_span_plan(trial, mode: str = "structural",
             source = "unknown"
         windows.append((start, end, dur_ms, source))
 
+    active_windows = [w for w in windows if w is not None]
+    if active_windows and all(
+        w[3] == "measured:step.extra.llm_start_end" for w in active_windows
+    ):
+        semantics = "explicit"
+        timing_stats = {"votes": 0}
+
+    is_missing_traj = bool(getattr(trial, "missing_trajectory", False))
+    exc_dict = trial.exception if isinstance(trial.exception, dict) else {}
+    exc_occurred_at = exc_dict.get("occurred_at") if isinstance(exc_dict.get("occurred_at"), str) else None
+    lifecycle_phases = getattr(trial, "lifecycle_phases", None) or {}
+
     gen_starts = [w[0] for w in windows if w and w[0] is not None]
     gen_ends = [w[1] for w in windows if w and w[1] is not None]
     context_ts = [parse_ts(s.timestamp) for s in steps
@@ -252,6 +394,11 @@ def build_span_plan(trial, mode: str = "structural",
     root_starts = gen_starts + [t for t in context_ts if t is not None]
     root_start = min(root_starts) if root_starts else None
     root_end = max(gen_ends) if gen_ends else None
+    if is_missing_traj:
+        if root_start is None:
+            root_start = parse_ts(getattr(trial, "started_at", None)) or parse_ts(exc_occurred_at)
+        if root_end is None:
+            root_end = parse_ts(getattr(trial, "finished_at", None)) or parse_ts(exc_occurred_at) or root_start
 
     root_span_id = span_id_of(trace_id, 0, "root")
     shared: dict[str, Any] = {
@@ -287,6 +434,33 @@ def build_span_plan(trial, mode: str = "structural",
         "attrs": {"message": sanitize(step.message, mode)},
     } for step in steps if step.source in ("user", "system") and step.message]
 
+    root_extra_attrs: dict[str, Any] = {}
+    if is_missing_traj:
+        semantics = "result_only" if root_start is not None else "missing"
+        root_extra_attrs["atif.missing_trajectory"] = True
+        if lifecycle_phases:
+            trace_metadata["langfuse.trace.metadata.lifecycle_phases"] = lifecycle_phases
+            for phase_name, phase_bounds in lifecycle_phases.items():
+                if not isinstance(phase_bounds, dict):
+                    continue
+                for bound_key in ("started_at", "finished_at"):
+                    ts_val = phase_bounds.get(bound_key)
+                    if isinstance(ts_val, str) and ts_val:
+                        root_events.append({
+                            "name": f"phase.{phase_name}.{bound_key}",
+                            "ts": ts_val,
+                            "attrs": {"phase": phase_name, "bound": bound_key},
+                        })
+        if exc_occurred_at:
+            root_events.append({
+                "name": "exception.occurred",
+                "ts": exc_occurred_at,
+                "attrs": {
+                    "error.type": str(exc_dict.get("exception_type") or "Exception"),
+                    "error.message": str(exc_dict.get("exception_message") or "")[:512],
+                },
+            })
+
     root = SpanSpec(
         name="trial",
         role="root",
@@ -296,6 +470,7 @@ def build_span_plan(trial, mode: str = "structural",
             **shared,
             **trace_metadata,
             **_error_attrs(trial),
+            **root_extra_attrs,
             "langfuse.observation.input": sanitize(trial.task_prompt, mode),
             "langfuse.observation.output": sanitize(trial.final_message, mode),
             "atif.trial_dir": trial.trial_dir.name,
@@ -341,6 +516,12 @@ def build_span_plan(trial, mode: str = "structural",
                 gen_attrs["atif.cost_usd"] = metrics["cost_usd"]
             if step.reasoning_content:
                 gen_attrs["atif.reasoning"] = sanitize(step.reasoning_content, mode)
+            llm_stream = step.extra.get("llm_stream") if isinstance(step.extra, dict) else None
+            if isinstance(llm_stream, dict):
+                gen_attrs["atif.llm_stream"] = sanitize(llm_stream, mode)
+                stream_start = llm_stream.get("stream_start_time")
+                if isinstance(stream_start, str) and stream_start:
+                    gen_attrs["langfuse.observation.completion_start_time"] = stream_start
 
             gen_idx = len(plan)
             plan.append(SpanSpec(
@@ -350,8 +531,40 @@ def build_span_plan(trial, mode: str = "structural",
                 end_ts=end.isoformat() if end else None,
                 parent=0,
             ))
+            r_win = _explicit_reasoning_window(step)
+            if r_win is not None:
+                plan.append(SpanSpec(
+                    name="reasoning", role="reasoning",
+                    span_id=span_id_of(trace_id, i, "reasoning"),
+                    start_ts=r_win[0].isoformat(),
+                    end_ts=r_win[1].isoformat(),
+                    parent=gen_idx,
+                    attributes={
+                        **shared,
+                        "langfuse.observation.type": "span",
+                        "langfuse.observation.output": sanitize(step.reasoning_content or "", mode),
+                        "atif.timing_source": "measured:step.extra.reasoning_start_end",
+                    },
+                ))
 
         for k, call in enumerate(step.tool_calls or []):
+            call_extra = call.get("extra") if isinstance(call.get("extra"), dict) else {}
+            perm_intr = call_extra.get("permission_interrupt")
+            if (i_win := _interrupt_window(perm_intr)) is not None:
+                plan.append(_build_interrupt_spec(
+                    trace_id=trace_id,
+                    step_idx=i,
+                    suffix=f"interrupt.{k}",
+                    name=f"interrupt.{call.get('function_name') or 'tool'}",
+                    parent=gen_idx if gen_idx is not None else 0,
+                    shared=shared,
+                    perm_intr=perm_intr,
+                    tool_call_id=call.get("tool_call_id"),
+                    start=i_win[0],
+                    end=i_win[1],
+                    mode=mode,
+                ))
+
             tool_attrs: dict[str, Any] = {
                 **shared,
                 "langfuse.observation.input": sanitize(call.get("arguments"), mode),
@@ -360,7 +573,11 @@ def build_span_plan(trial, mode: str = "structural",
                 "atif.tool_call_id": call.get("tool_call_id"),
                 "atif.model_name": step.model_name,
             }
-            if window is not None and window[3].startswith("measured"):
+            explicit_tool = _explicit_tool_window(step, call)
+            if explicit_tool is not None:
+                tool_start, tool_end = explicit_tool
+                tool_attrs["atif.timing_source"] = "measured:tool_call.extra"
+            elif window is not None and window[3].startswith("measured"):
                 # 模型调用结束后才有工具执行，上界是下一次调用的起点
                 tool_start = window[1]
                 tool_end = _next_window_start(windows, i) or window[1]
@@ -380,6 +597,25 @@ def build_span_plan(trial, mode: str = "structural",
                 end_ts=tool_end.isoformat() if tool_end else None,
                 parent=gen_idx if gen_idx is not None else 0,
             ))
+
+        unmatched = step.extra.get("permission_interrupts") if isinstance(step.extra, dict) else None
+        if isinstance(unmatched, list):
+            for m, perm_intr in enumerate(unmatched):
+                if (i_win := _interrupt_window(perm_intr)) is None:
+                    continue
+                plan.append(_build_interrupt_spec(
+                    trace_id=trace_id,
+                    step_idx=i,
+                    suffix=f"interrupt.unmatched.{m}",
+                    name="interrupt.rejected",
+                    parent=gen_idx if gen_idx is not None else 0,
+                    shared=shared,
+                    perm_intr=perm_intr,
+                    tool_call_id=None,
+                    start=i_win[0],
+                    end=i_win[1],
+                    mode=mode,
+                ))
 
     _attach_trial_error(plan, trial)
 
@@ -405,8 +641,239 @@ def build_span_plan(trial, mode: str = "structural",
             parent=0,
         ))
 
-    _normalize(plan, root_start or EPOCH)
+    expanded_start = _expand_root_bounds(plan)
+    _normalize(plan, expanded_start or root_start or EPOCH)
+    if is_missing_traj:
+        exc_type = str(exc_dict.get("exception_type") or "Exception")
+        plan[0].name = f"trial [no trajectory · {exc_type}]"
+    else:
+        breakdown = compute_timing_breakdown(plan)
+        if breakdown is not None:
+            plan[0].name = breakdown["root_label"]
+            plan[0].attributes["langfuse.trace.metadata.timing_summary"] = breakdown["summary_text"]
+            plan[0].attributes["langfuse.trace.metadata.timing_breakdown"] = {
+                k: breakdown[k]
+                for k in ("total_ms", "total_s", "root_start_time", "root_end_time",
+                          "by_role", "categories", "sub_categories")
+            }
     return plan
+
+
+_MIN_SEGMENT_S = 0.0005
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    valid = sorted((s, e) for s, e in intervals if e > s)
+    if not valid:
+        return []
+    merged: list[tuple[float, float]] = [valid[0]]
+    for start, end in valid[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _subtract_intervals(
+    base: list[tuple[float, float]],
+    covered: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    merged_cov = _merge_intervals(covered)
+    result: list[tuple[float, float]] = []
+    for b_start, b_end in _merge_intervals(base):
+        cursor = b_start
+        for c_start, c_end in merged_cov:
+            if c_end <= cursor:
+                continue
+            if c_start >= b_end:
+                break
+            if c_start - cursor >= _MIN_SEGMENT_S:
+                result.append((cursor, min(c_start, b_end)))
+            cursor = max(cursor, c_end)
+            if cursor >= b_end:
+                break
+        if b_end - cursor >= _MIN_SEGMENT_S:
+            result.append((cursor, b_end))
+    return result
+
+
+def _interval_sum(intervals: list[tuple[float, float]]) -> float:
+    return sum(end - start for start, end in intervals if end > start)
+
+
+def _format_segment(start_s: float, end_s: float, root_start: datetime) -> dict[str, Any]:
+    return {
+        "range": f"+{start_s:.2f}s~+{end_s:.2f}s ({end_s - start_s:.2f}s)",
+        "start_offset_s": round(start_s, 3),
+        "end_offset_s": round(end_s, 3),
+        "duration_ms": round((end_s - start_s) * 1000.0, 3),
+        "start_time": (root_start + timedelta(seconds=start_s)).isoformat(),
+        "end_time": (root_start + timedelta(seconds=end_s)).isoformat(),
+    }
+
+
+def _format_root_label(
+    categories: dict[str, dict[str, Any]],
+    overhead: dict[str, Any] | None,
+) -> str:
+    non_overhead = [
+        (name, entry) for name, entry in categories.items()
+        if name != "overhead" and entry.get("duration_ms", 0.0) > 0
+    ]
+    non_overhead.sort(key=lambda item: (item[0] != "llm", -float(item[1]["duration_ms"])))
+    parts: list[str] = []
+    for name, entry in non_overhead[:4]:
+        parts.append(f"{name} {entry['pct']:.1f}%")
+    if len(non_overhead) > 4:
+        other_pct = sum(float(entry["pct"]) for _, entry in non_overhead[4:])
+        if other_pct >= 0.1:
+            parts.append(f"other {other_pct:.1f}%")
+    if overhead and float(overhead.get("pct", 0.0)) >= 0.1:
+        parts.append(f"overhead {overhead['pct']:.1f}%")
+    return f"trial [{' | '.join(parts)}]" if parts else "trial"
+
+
+def _format_timing_summary(
+    total_s: float,
+    categories: dict[str, dict[str, Any]],
+    overhead: dict[str, Any] | None,
+    sub_categories: dict[str, dict[str, Any]],
+) -> str:
+    lines: list[str] = []
+    ordered = [
+        (name, entry) for name, entry in categories.items()
+        if name != "overhead" and entry.get("duration_ms", 0.0) > 0
+    ]
+    ordered.sort(key=lambda item: (item[0] != "llm", -float(item[1]["duration_ms"])))
+    if overhead and float(overhead.get("duration_ms", 0.0)) > 0:
+        ordered.append(("overhead", overhead))
+    for name, entry in ordered:
+        secs = float(entry["duration_ms"]) / 1000.0
+        segs = ", ".join(s["range"] for s in entry.get("segments") or [])
+        lines.append(f"{name}: {entry['pct']:.1f}% ({secs:.2f}s/{total_s:.2f}s, {entry['count']}x) | {segs}")
+    for name, entry in sub_categories.items():
+        if float(entry.get("duration_ms", 0.0)) <= 0:
+            continue
+        secs = float(entry["duration_ms"]) / 1000.0
+        segs = ", ".join(s["range"] for s in entry.get("segments") or [])
+        sub_note = f"占总 {entry['pct_of_total']:.1f}%"
+        if entry.get("pct_of_llm") is not None:
+            sub_note += f", 占llm {entry['pct_of_llm']:.1f}%"
+        lines.append(f"[{name} 子项]: {sub_note} ({secs:.2f}s, {entry['count']}x) | {segs}")
+    return "\n".join(lines)
+
+
+def _clip_interval(spec: SpanSpec, root_start: datetime, root_s: float) -> tuple[float, float] | None:
+    s = parse_ts(spec.start_ts)
+    e = parse_ts(spec.end_ts)
+    if s is None or e is None or e <= s:
+        return None
+    start_off = max(0.0, (s - root_start).total_seconds())
+    end_off = min(root_s, (e - root_start).total_seconds())
+    return (start_off, end_off) if end_off > start_off else None
+
+
+def _build_bucket_entry(
+    intervals: list[tuple[float, float]],
+    root_start: datetime,
+    root_s: float,
+    *,
+    count: int,
+) -> dict[str, Any]:
+    merged = _merge_intervals(intervals)
+    raw_s = _interval_sum(intervals)
+    wall_s = _interval_sum(merged)
+    entry: dict[str, Any] = {
+        "count": count,
+        "duration_ms": round(wall_s * 1000.0, 3),
+        "pct": round(wall_s / root_s * 100.0, 1),
+        "segments": [_format_segment(s, e, root_start) for s, e in merged],
+    }
+    if abs(raw_s - wall_s) >= _MIN_SEGMENT_S:
+        entry["raw_duration_ms"] = round(raw_s * 1000.0, 3)
+    return entry
+
+
+def compute_timing_breakdown(plan: list[SpanSpec]) -> dict[str, Any] | None:
+    """按 Span 角色/名称聚合耗时占比及各段起止时间，兼容并行调用区间去重。"""
+    if not plan:
+        return None
+    root = plan[0]
+    root_start = parse_ts(root.start_ts)
+    root_end = parse_ts(root.end_ts)
+    if root_start is None or root_end is None:
+        return None
+    root_s = (root_end - root_start).total_seconds()
+    if root_s <= 0:
+        return None
+
+    primary_intervals: dict[str, list[tuple[float, float]]] = {}
+    role_intervals: dict[str, list[tuple[float, float]]] = {}
+    sub_intervals: dict[str, list[tuple[float, float]]] = {}
+
+    for spec in plan[1:]:
+        iv = _clip_interval(spec, root_start, root_s)
+        if iv is None:
+            continue
+        if spec.role == "generation":
+            primary_intervals.setdefault("llm", []).append(iv)
+            role_intervals.setdefault("llm", []).append(iv)
+        elif spec.role == "tool":
+            cat = spec.name or "tool.unknown"
+            primary_intervals.setdefault(cat, []).append(iv)
+            role_intervals.setdefault("tool", []).append(iv)
+        elif spec.role == "interrupt":
+            cat = spec.name or "interrupt.unknown"
+            primary_intervals.setdefault(cat, []).append(iv)
+            role_intervals.setdefault("interrupt", []).append(iv)
+        elif spec.role == "reasoning":
+            sub_intervals.setdefault("reasoning", []).append(iv)
+
+    categories: dict[str, dict[str, Any]] = {
+        name: _build_bucket_entry(ivs, root_start, root_s, count=len(ivs))
+        for name, ivs in primary_intervals.items()
+    }
+    by_role: dict[str, dict[str, Any]] = {
+        role: _build_bucket_entry(ivs, root_start, root_s, count=len(ivs))
+        for role, ivs in role_intervals.items()
+    }
+
+    all_primary = _merge_intervals([iv for ivs in primary_intervals.values() for iv in ivs])
+    overhead_ivs = _subtract_intervals([(0.0, root_s)], all_primary)
+    overhead_entry: dict[str, Any] | None = None
+    if overhead_ivs:
+        overhead_entry = _build_bucket_entry(
+            overhead_ivs, root_start, root_s, count=len(overhead_ivs))
+        categories["overhead"] = overhead_entry
+        by_role["overhead"] = overhead_entry
+
+    llm_wall_s = (by_role["llm"]["duration_ms"] / 1000.0) if "llm" in by_role else 0.0
+    sub_categories: dict[str, dict[str, Any]] = {}
+    for name, ivs in sub_intervals.items():
+        merged = _merge_intervals(ivs)
+        wall_s = _interval_sum(merged)
+        sub_entry: dict[str, Any] = {
+            "count": len(ivs),
+            "duration_ms": round(wall_s * 1000.0, 3),
+            "pct_of_total": round(wall_s / root_s * 100.0, 1),
+            "pct_of_llm": round(wall_s / llm_wall_s * 100.0, 1) if (name == "reasoning" and llm_wall_s > 0) else None,
+            "segments": [_format_segment(s, e, root_start) for s, e in merged],
+        }
+        sub_categories[name] = sub_entry
+
+    return {
+        "total_ms": round(root_s * 1000.0, 3),
+        "total_s": round(root_s, 3),
+        "root_start_time": root_start.isoformat(),
+        "root_end_time": root_end.isoformat(),
+        "root_label": _format_root_label(categories, overhead_entry),
+        "summary_text": _format_timing_summary(root_s, categories, overhead_entry, sub_categories),
+        "by_role": by_role,
+        "categories": categories,
+        "sub_categories": sub_categories,
+    }
 
 
 def _normalize(plan: list[SpanSpec], fallback: datetime) -> None:
