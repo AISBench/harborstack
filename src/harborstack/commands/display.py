@@ -237,7 +237,7 @@ def build_entry(rec, plan: list[planmod.SpanSpec], stats: dict,
                 host: str) -> dict:
     timing, llm_sum_match = _timing(plan, stats)
     trace_id = format(plan[0].trace_id, "032x")
-    return {
+    entry: dict = {
         "name": rec.task_id,
         "trial_id": rec.trial_dir.name,
         "trace": {"id": trace_id, "url": _trace_url(host, trace_id)},
@@ -260,6 +260,9 @@ def build_entry(rec, plan: list[planmod.SpanSpec], stats: dict,
         "status": "ok",
         "error": None,
     }
+    if getattr(rec, "missing_trajectory", False):
+        entry["missing_trajectory"] = True
+    return entry
 
 
 def _argv_value(argv: list[str], *names: str) -> str:
@@ -349,7 +352,11 @@ def run_display(cfg: dict, run_dir: str | None = None, dry_run: bool = False,
             try:
                 ids = exporter.send(plan)
                 exporter.flush()
-                breakdown = planmod.compute_timing_breakdown(plan)
+                breakdown = (
+                    None
+                    if getattr(rec, "missing_trajectory", False)
+                    else planmod.compute_timing_breakdown(plan)
+                )
                 entry["scores"] = [
                     {"name": name, "status": status, "detail": detail}
                     for name, status, detail in scoresmod.backfill(

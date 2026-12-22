@@ -382,6 +382,11 @@ def build_span_plan(trial, mode: str = "structural",
         semantics = "explicit"
         timing_stats = {"votes": 0}
 
+    is_missing_traj = bool(getattr(trial, "missing_trajectory", False))
+    exc_dict = trial.exception if isinstance(trial.exception, dict) else {}
+    exc_occurred_at = exc_dict.get("occurred_at") if isinstance(exc_dict.get("occurred_at"), str) else None
+    lifecycle_phases = getattr(trial, "lifecycle_phases", None) or {}
+
     gen_starts = [w[0] for w in windows if w and w[0] is not None]
     gen_ends = [w[1] for w in windows if w and w[1] is not None]
     context_ts = [parse_ts(s.timestamp) for s in steps
@@ -389,6 +394,11 @@ def build_span_plan(trial, mode: str = "structural",
     root_starts = gen_starts + [t for t in context_ts if t is not None]
     root_start = min(root_starts) if root_starts else None
     root_end = max(gen_ends) if gen_ends else None
+    if is_missing_traj:
+        if root_start is None:
+            root_start = parse_ts(getattr(trial, "started_at", None)) or parse_ts(exc_occurred_at)
+        if root_end is None:
+            root_end = parse_ts(getattr(trial, "finished_at", None)) or parse_ts(exc_occurred_at) or root_start
 
     root_span_id = span_id_of(trace_id, 0, "root")
     shared: dict[str, Any] = {
@@ -424,6 +434,33 @@ def build_span_plan(trial, mode: str = "structural",
         "attrs": {"message": sanitize(step.message, mode)},
     } for step in steps if step.source in ("user", "system") and step.message]
 
+    root_extra_attrs: dict[str, Any] = {}
+    if is_missing_traj:
+        semantics = "result_only" if root_start is not None else "missing"
+        root_extra_attrs["atif.missing_trajectory"] = True
+        if lifecycle_phases:
+            trace_metadata["langfuse.trace.metadata.lifecycle_phases"] = lifecycle_phases
+            for phase_name, phase_bounds in lifecycle_phases.items():
+                if not isinstance(phase_bounds, dict):
+                    continue
+                for bound_key in ("started_at", "finished_at"):
+                    ts_val = phase_bounds.get(bound_key)
+                    if isinstance(ts_val, str) and ts_val:
+                        root_events.append({
+                            "name": f"phase.{phase_name}.{bound_key}",
+                            "ts": ts_val,
+                            "attrs": {"phase": phase_name, "bound": bound_key},
+                        })
+        if exc_occurred_at:
+            root_events.append({
+                "name": "exception.occurred",
+                "ts": exc_occurred_at,
+                "attrs": {
+                    "error.type": str(exc_dict.get("exception_type") or "Exception"),
+                    "error.message": str(exc_dict.get("exception_message") or "")[:512],
+                },
+            })
+
     root = SpanSpec(
         name="trial",
         role="root",
@@ -433,6 +470,7 @@ def build_span_plan(trial, mode: str = "structural",
             **shared,
             **trace_metadata,
             **_error_attrs(trial),
+            **root_extra_attrs,
             "langfuse.observation.input": sanitize(trial.task_prompt, mode),
             "langfuse.observation.output": sanitize(trial.final_message, mode),
             "atif.trial_dir": trial.trial_dir.name,
@@ -605,15 +643,19 @@ def build_span_plan(trial, mode: str = "structural",
 
     expanded_start = _expand_root_bounds(plan)
     _normalize(plan, expanded_start or root_start or EPOCH)
-    breakdown = compute_timing_breakdown(plan)
-    if breakdown is not None:
-        plan[0].name = breakdown["root_label"]
-        plan[0].attributes["langfuse.trace.metadata.timing_summary"] = breakdown["summary_text"]
-        plan[0].attributes["langfuse.trace.metadata.timing_breakdown"] = {
-            k: breakdown[k]
-            for k in ("total_ms", "total_s", "root_start_time", "root_end_time",
-                      "by_role", "categories", "sub_categories")
-        }
+    if is_missing_traj:
+        exc_type = str(exc_dict.get("exception_type") or "Exception")
+        plan[0].name = f"trial [no trajectory · {exc_type}]"
+    else:
+        breakdown = compute_timing_breakdown(plan)
+        if breakdown is not None:
+            plan[0].name = breakdown["root_label"]
+            plan[0].attributes["langfuse.trace.metadata.timing_summary"] = breakdown["summary_text"]
+            plan[0].attributes["langfuse.trace.metadata.timing_breakdown"] = {
+                k: breakdown[k]
+                for k in ("total_ms", "total_s", "root_start_time", "root_end_time",
+                          "by_role", "categories", "sub_categories")
+            }
     return plan
 
 

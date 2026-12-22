@@ -279,8 +279,7 @@ def test_load_trials_reports_case_without_atif(tmp_path: Path):
     orphan = job / "broken__agent__model__1"
     orphan.mkdir(parents=True)
     (orphan / "result.json").write_text(json.dumps({
-        "exception_info": {"exception_type": "NonZeroAgentExitCodeError",
-                           "exception_message": "jiuwenswarm run failed (402)"},
+        "trial_name": "broken__agent__model__1",
     }), encoding="utf-8")
 
     records, skipped, missing = scan.load_trials(job)
@@ -291,8 +290,110 @@ def test_load_trials_reports_case_without_atif(tmp_path: Path):
     assert missing[0]["kind"] == "missing_atif"
     assert missing[0]["path"] == str(orphan.resolve())
     assert "缺少" in missing[0]["reason"]
-    assert "NonZeroAgentExitCodeError" in missing[0]["reason"]
     assert "exception" not in missing[0], "报告只留定位信息，细节回原始目录查"
+
+
+def test_load_trials_synthesizes_exception_trial_without_atif(tmp_path: Path):
+    job = tmp_path / "tb21-run1"
+    _make_trial(job, name="ok__agent__model__1")
+    orphan = job / "financial-document-processor__eAQ8bHY"
+    orphan.mkdir(parents=True)
+    (orphan / "result.json").write_text(json.dumps({
+        "task_name": "financial-document-processor",
+        "trial_name": "financial-document-processor__eAQ8bHY",
+        "task_id": {"path": "/workspace/.local/tb21-16/financial-document-processor"},
+        "config": {"job_id": "should-not-override-run-id", "agent": {"name": "traced"}},
+        "agent_info": {
+            "name": "jiuwenswarm",
+            "version": "0.2.10",
+            "model_info": {"name": "deepseek-v4.1-flash", "provider": "anthropic"},
+        },
+        "started_at": "2026-12-22T03:54:13.106007Z",
+        "finished_at": "2026-12-22T04:16:12.998496Z",
+        "environment_setup": {
+            "started_at": "2026-12-22T03:54:14.101352Z",
+            "finished_at": "2026-12-22T03:54:19.747149Z",
+        },
+        "agent_setup": {
+            "started_at": "2026-12-22T03:54:19.747196Z",
+            "finished_at": "2026-12-22T04:15:58.939050Z",
+        },
+        "agent_execution": None,
+        "exception_info": {
+            "exception_type": "RuntimeError",
+            "exception_message": "Command timed out after 1200 seconds",
+            "exception_traceback": "Traceback...\nRuntimeError: Command timed out after 1200 seconds",
+            "occurred_at": "2026-12-22T04:15:58.943684Z",
+        },
+    }), encoding="utf-8")
+
+    records, skipped, missing = scan.load_trials(job)
+
+    assert skipped == 0
+    assert missing == []
+    by_dir = {r.trial_dir.name: r for r in records}
+    assert set(by_dir) == {"ok__agent__model__1", "financial-document-processor__eAQ8bHY"}
+    rec = by_dir["financial-document-processor__eAQ8bHY"]
+    assert rec.missing_trajectory is True
+    assert rec.task_id == "financial-document-processor"
+    assert rec.agent_name == "jiuwenswarm"
+    assert rec.model_name == "deepseek-v4.1-flash"
+    assert rec.run_id == "tb21-run1"
+    assert rec.session_id == "financial-document-processor__eAQ8bHY"
+    assert rec.started_at == "2026-12-22T03:54:13.106007Z"
+    assert rec.finished_at == "2026-12-22T04:16:12.998496Z"
+    assert set(rec.lifecycle_phases) == {"environment_setup", "agent_setup"}
+    assert "RuntimeError: Command timed out after 1200 seconds" in rec.final_message
+    assert "Traceback..." in rec.final_message
+
+
+def test_build_span_plan_missing_trajectory_exception(tmp_path: Path):
+    orphan = tmp_path / "tb21-run1" / "financial-document-processor__eAQ8bHY"
+    orphan.mkdir(parents=True)
+    (orphan / "result.json").write_text(json.dumps({
+        "task_name": "financial-document-processor",
+        "trial_name": "financial-document-processor__eAQ8bHY",
+        "agent_info": {
+            "name": "jiuwenswarm",
+            "model_info": {"name": "deepseek-v4.1-flash"},
+        },
+        "started_at": "2026-12-22T03:54:13.106007Z",
+        "finished_at": "2026-12-22T04:16:12.998496Z",
+        "agent_setup": {
+            "started_at": "2026-12-22T03:54:19.747196Z",
+            "finished_at": "2026-12-22T04:15:58.939050Z",
+        },
+        "exception_info": {
+            "exception_type": "RuntimeError",
+            "exception_message": "Command timed out after 1200 seconds",
+            "occurred_at": "2026-12-22T04:15:58.943684Z",
+        },
+    }), encoding="utf-8")
+
+    rec = scan.load_exception_trial(orphan)
+    assert rec is not None
+    plan = planmod.build_span_plan(rec, mode="full", run_name="tb21-run1")
+    stats = planmod.plan_stats(plan)
+
+    assert len(plan) == 1
+    root = plan[0]
+    assert root.name == "trial [no trajectory · RuntimeError]"
+    assert root.attributes["langfuse.observation.level"] == "ERROR"
+    assert root.attributes["error.type"] == "RuntimeError"
+    assert root.attributes["atif.missing_trajectory"] is True
+    assert root.attributes["atif.timing_semantics"] == "result_only"
+    assert "langfuse.trace.metadata.timing_breakdown" not in root.attributes
+    assert root.attributes["langfuse.trace.metadata.lifecycle_phases"] == {
+        "agent_setup": {
+            "started_at": "2026-12-22T03:54:19.747196Z",
+            "finished_at": "2026-12-22T04:15:58.939050Z",
+        }
+    }
+    event_names = {e["name"] for e in root.events}
+    assert {"phase.agent_setup.started_at", "phase.agent_setup.finished_at", "exception.occurred"} <= event_names
+    assert stats["root_s"] == pytest.approx(1319.892489, rel=1e-4)
+    assert stats["negative"] == 0
+    assert stats["outside_root"] == 0
 
 
 def test_case_discovery_ignores_directory_names(tmp_path: Path):
