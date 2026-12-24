@@ -33,6 +33,7 @@ class StepRecord:
     metrics: dict[str, Any]
     extra: dict[str, Any] = field(default_factory=dict)
     observation_results: list[dict[str, Any]] = field(default_factory=list)
+    reasoning_effort: str | None = None
 
 
 @dataclass
@@ -57,6 +58,8 @@ class TrialRecord:
     started_at: str | None = None
     finished_at: str | None = None
     lifecycle_phases: dict[str, dict[str, str]] = field(default_factory=dict)
+    agent_version: str | None = None
+    trajectory_extra: dict[str, Any] = field(default_factory=dict)
 
 
 class ScanError(Exception):
@@ -176,6 +179,12 @@ def _meta_from_result(result: dict[str, Any]) -> dict[str, Any]:
         or agent_info.get("name")
         or cfg_agent.get("name")
     )
+    agent_version = (
+        result.get("agent_version")
+        or (result.get("agent") or {}).get("version")
+        or agent_info.get("version")
+        or cfg_agent.get("version")
+    )
     model_info = agent_info.get("model_info") if isinstance(agent_info.get("model_info"), dict) else {}
     model = (
         result.get("model_name")
@@ -195,8 +204,8 @@ def _meta_from_result(result: dict[str, Any]) -> dict[str, Any]:
     reward = res.get("reward") if isinstance(res, dict) else None
     if reward is None:
         reward = result.get("reward")
-    return {"agent_name": agent, "model_name": model, "task_id": task,
-            "run_id": run_id, "reward": reward}
+    return {"agent_name": agent, "agent_version": agent_version, "model_name": model,
+            "task_id": task, "run_id": run_id, "reward": reward}
 
 
 _LIFECYCLE_KEYS = ("environment_setup", "agent_setup", "agent_execution", "verifier")
@@ -340,6 +349,8 @@ def load_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialRecord:
         obs_text = "\n".join(
             text_of(r.get("content")) for r in (obs.get("results") or [])
         )
+        step_extra = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
+        raw_effort = raw.get("reasoning_effort") or step_extra.get("reasoning_effort")
         steps.append(StepRecord(
             step_id=int(raw.get("step_id") or 0),
             source=str(raw.get("source") or ""),
@@ -352,7 +363,8 @@ def load_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialRecord:
             observation_results=[r for r in (obs.get("results") or [])
                                  if isinstance(r, dict)],
             metrics=dict(raw.get("metrics") or {}),
-            extra=dict(raw.get("extra") or {}),
+            extra=dict(step_extra),
+            reasoning_effort=str(raw_effort) if isinstance(raw_effort, str) and raw_effort else None,
         ))
 
     task_prompt = next((s.message for s in steps
@@ -376,6 +388,7 @@ def load_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialRecord:
                   (extra.get("phenotypes") or result.get("phenotypes") or [])]
     exc_info = result.get("exception_info")
     exception = dict(exc_info) if isinstance(exc_info, dict) else None
+    raw_ver = agent_cfg.get("version") or from_result.get("agent_version")
 
     return TrialRecord(
         trial_dir=trial_dir,
@@ -394,6 +407,8 @@ def load_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialRecord:
         reward_details=details,
         phenotypes=phenotypes,
         exception=exception,
+        agent_version=str(raw_ver) if raw_ver else None,
+        trajectory_extra=dict(extra) if isinstance(extra, dict) else {},
     )
 
 
@@ -435,6 +450,8 @@ def load_exception_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialR
     else:
         final_message = summary
 
+    raw_ver = from_result.get("agent_version")
+
     return TrialRecord(
         trial_dir=trial_dir,
         task_id=str(task_id),
@@ -456,6 +473,7 @@ def load_exception_trial(trial_dir: str | Path, run_id_hint: str = "") -> TrialR
         started_at=started_at,
         finished_at=finished_at,
         lifecycle_phases=_lifecycle_phases(result),
+        agent_version=str(raw_ver) if raw_ver else None,
     )
 
 

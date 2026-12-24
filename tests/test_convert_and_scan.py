@@ -943,3 +943,65 @@ def test_score_items_with_timing_breakdown_and_backward_compat(tmp_path: Path):
     assert items["time_pct.llm"]["value"] == pytest.approx(33.3)
     assert "+1.00s~+3.00s" in items["time_pct.llm"]["comment"]
     assert "占llm 25.0%" in items["time_pct.reasoning"]["comment"]
+
+
+def test_passthrough_agent_version_reasoning_effort_and_trace_extra(tmp_path: Path):
+    from harborstack.convert.export import _to_attrs
+
+    trial_dir = tmp_path / "run-meta" / "task-meta__dsh__model__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.6",
+        "session_id": "task-meta__dsh__model__1__env",
+        "agent": {
+            "name": "dsh-minimal",
+            "version": "0.3.0rc2",
+            "model_name": "deepseek-v4.1-flash",
+        },
+        "steps": [
+            {"step_id": 1, "source": "user", "timestamp": _iso(0.0), "message": "go"},
+            {
+                "step_id": 2,
+                "source": "agent",
+                "model_name": "deepseek-v4.1-flash",
+                "reasoning_effort": "max",
+                "message": "done",
+                "metrics": {"prompt_tokens": 100, "completion_tokens": 20},
+                "extra": {
+                    "llm_start_time": _iso(1.0),
+                    "llm_end_time": _iso(3.0),
+                    "llm_duration_ms": 2000.0,
+                },
+            },
+        ],
+        "final_metrics": {
+            "total_prompt_tokens": 100,
+            "total_completion_tokens": 20,
+            "total_steps": 2,
+            "extra": {"peak_context_tokens": 9116},
+        },
+        "extra": {
+            "finish_reason": "completed",
+            "llm_retry_count": 0,
+        },
+    }), encoding="utf-8")
+
+    rec = scan.load_trial(trial_dir, run_id_hint="run-meta")
+    assert rec.agent_version == "0.3.0rc2"
+    assert rec.trajectory_extra["finish_reason"] == "completed"
+    assert rec.trajectory_extra["llm_retry_count"] == 0
+    assert rec.steps[1].reasoning_effort == "max"
+
+    plan = planmod.build_span_plan(rec)
+    root = plan[0]
+    assert root.attributes["langfuse.trace.metadata.agent_version"] == "0.3.0rc2"
+    assert root.attributes["langfuse.trace.metadata.finish_reason"] == "completed"
+    assert root.attributes["langfuse.trace.metadata.llm_retry_count"] == 0
+    assert root.attributes["langfuse.trace.metadata.peak_context_tokens"] == 9116
+
+    llm_span = next(s for s in plan if s.role == "generation")
+    assert llm_span.attributes["atif.reasoning_effort"] == "max"
+
+    exported = _to_attrs(root.attributes)
+    assert exported["langfuse.trace.metadata.llm_retry_count"] == 0
+
