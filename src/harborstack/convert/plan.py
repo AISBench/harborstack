@@ -186,14 +186,20 @@ def _attach_trial_error(plan: list, trial) -> None:
         last_gen.attributes.update(error)
 
 
+def _matched_observation(step, tool_call_id: Any) -> dict[str, Any] | None:
+    if not tool_call_id:
+        return None
+    for result in step.observation_results:
+        if result.get("source_call_id") == tool_call_id:
+            return result
+    return None
+
+
 def _tool_output(step, tool_call_id: Any) -> str:
-    """按 source_call_id 精确取该调用的观察结果，取不到才回落整段文本。"""
-    if tool_call_id:
-        for result in step.observation_results:
-            if result.get("source_call_id") == tool_call_id:
-                text = text_of(result.get("content"))
-                if text:
-                    return text
+    """按 source_call_id 精确取该调用的观察结果，匹配到但为空也直接返回，找不到才回落整段文本。"""
+    matched = _matched_observation(step, tool_call_id)
+    if matched is not None:
+        return text_of(matched.get("content"))
     return step.observation_text
 
 
@@ -590,6 +596,7 @@ def build_span_plan(trial, mode: str = "structural",
                     mode=mode,
                 ))
 
+            matched_obs = _matched_observation(step, call.get("tool_call_id"))
             tool_attrs: dict[str, Any] = {
                 **shared,
                 "langfuse.observation.input": sanitize(call.get("arguments"), mode),
@@ -598,6 +605,15 @@ def build_span_plan(trial, mode: str = "structural",
                 "atif.tool_call_id": call.get("tool_call_id"),
                 "atif.model_name": step.model_name,
             }
+            obs_extra = (
+                matched_obs.get("extra")
+                if isinstance(matched_obs, dict) and isinstance(matched_obs.get("extra"), dict)
+                else {}
+            )
+            if obs_extra.get("is_error"):
+                tool_attrs["atif.tool_is_error"] = True
+            if obs_extra.get("error") is not None:
+                tool_attrs["atif.tool_error"] = sanitize(obs_extra["error"], mode)
             explicit_tool = _explicit_tool_window(step, call)
             if explicit_tool is not None:
                 tool_start, tool_end = explicit_tool

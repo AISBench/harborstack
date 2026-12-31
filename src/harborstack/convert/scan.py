@@ -170,25 +170,27 @@ def _parse_dir_name(name: str) -> dict[str, str]:
 
 def _meta_from_result(result: dict[str, Any]) -> dict[str, Any]:
     agent_info = result.get("agent_info") if isinstance(result.get("agent_info"), dict) else {}
+    raw_agent = result.get("agent") if isinstance(result.get("agent"), dict) else {}
+    raw_task = result.get("task") if isinstance(result.get("task"), dict) else {}
     cfg_agent = (result.get("config") or {}).get("agent") if isinstance(result.get("config"), dict) else {}
     if not isinstance(cfg_agent, dict):
         cfg_agent = {}
     agent = (
         result.get("agent_name")
-        or (result.get("agent") or {}).get("name")
+        or raw_agent.get("name")
         or agent_info.get("name")
         or cfg_agent.get("name")
     )
     agent_version = (
         result.get("agent_version")
-        or (result.get("agent") or {}).get("version")
+        or raw_agent.get("version")
         or agent_info.get("version")
         or cfg_agent.get("version")
     )
     model_info = agent_info.get("model_info") if isinstance(agent_info.get("model_info"), dict) else {}
     model = (
         result.get("model_name")
-        or (result.get("agent") or {}).get("model_name")
+        or raw_agent.get("model_name")
         or model_info.get("name")
         or cfg_agent.get("model_name")
     )
@@ -196,7 +198,7 @@ def _meta_from_result(result: dict[str, Any]) -> dict[str, Any]:
     task = (
         result.get("task_name")
         or (raw_task_id if isinstance(raw_task_id, str) else None)
-        or (result.get("task") or {}).get("name")
+        or raw_task.get("name")
     )
     run_id = result.get("run_id") or result.get("job_id")
     res = (result.get("result") or result.get("trial_result")
@@ -491,7 +493,13 @@ def load_trials(root: str | Path, trial_filter: str = "all",
     missing: list[dict[str, Any]] = []
     for path in iter_case_dirs(root):
         if not looks_like_trial(path):
-            fallback = load_exception_trial(path, run_id_hint=run_id_hint)
+            try:
+                fallback = load_exception_trial(path, run_id_hint=run_id_hint)
+            except Exception as exc:  # noqa: BLE001 - 单个残缺目录解析异常不影响整批
+                skipped += 1
+                if on_skip is not None:
+                    on_skip(path, exc)
+                continue
             if fallback is not None:
                 if trial_filter == "success" and not (fallback.reward is not None and fallback.reward > 0):
                     continue
