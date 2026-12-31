@@ -943,3 +943,179 @@ def test_score_items_with_timing_breakdown_and_backward_compat(tmp_path: Path):
     assert items["time_pct.llm"]["value"] == pytest.approx(33.3)
     assert "+1.00s~+3.00s" in items["time_pct.llm"]["comment"]
     assert "占llm 25.0%" in items["time_pct.reasoning"]["comment"]
+
+
+def test_passthrough_agent_version_reasoning_effort_and_trace_extra(tmp_path: Path):
+    from harborstack.convert.export import _to_attrs
+
+    trial_dir = tmp_path / "run-meta" / "task-meta__dsh__model__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.6",
+        "session_id": "task-meta__dsh__model__1__env",
+        "agent": {
+            "name": "dsh-minimal",
+            "version": "0.3.0rc2",
+            "model_name": "deepseek-v4.1-flash",
+        },
+        "steps": [
+            {"step_id": 1, "source": "user", "timestamp": _iso(0.0), "message": "go"},
+            {
+                "step_id": 2,
+                "source": "agent",
+                "model_name": "deepseek-v4.1-flash",
+                "reasoning_effort": "max",
+                "message": "done",
+                "metrics": {"prompt_tokens": 100, "completion_tokens": 20},
+                "extra": {
+                    "llm_start_time": _iso(1.0),
+                    "llm_end_time": _iso(3.0),
+                    "llm_duration_ms": 2000.0,
+                },
+            },
+        ],
+        "final_metrics": {
+            "total_prompt_tokens": 100,
+            "total_completion_tokens": 20,
+            "total_steps": 2,
+            "extra": {"peak_context_tokens": 9116},
+        },
+        "extra": {
+            "finish_reason": "completed",
+            "llm_retry_count": 0,
+        },
+    }), encoding="utf-8")
+
+    rec = scan.load_trial(trial_dir, run_id_hint="run-meta")
+    assert rec.agent_version == "0.3.0rc2"
+    assert rec.trajectory_extra["finish_reason"] == "completed"
+    assert rec.trajectory_extra["llm_retry_count"] == 0
+    assert rec.steps[1].reasoning_effort == "max"
+
+    plan = planmod.build_span_plan(rec)
+    root = plan[0]
+    assert root.attributes["langfuse.trace.metadata.agent_version"] == "0.3.0rc2"
+    assert root.attributes["langfuse.trace.metadata.finish_reason"] == "completed"
+    assert root.attributes["langfuse.trace.metadata.llm_retry_count"] == 0
+    assert root.attributes["langfuse.trace.metadata.peak_context_tokens"] == 9116
+
+    llm_span = next(s for s in plan if s.role == "generation")
+    assert llm_span.attributes["atif.reasoning_effort"] == "max"
+
+    exported = _to_attrs(root.attributes)
+    assert exported["langfuse.trace.metadata.llm_retry_count"] == 0
+
+
+def test_meta_from_result_handles_string_agent_and_isolates_exception_trial(
+    tmp_path: Path, monkeypatch
+):
+    job = tmp_path / "run-str-agent"
+    # 1. 正常带轨迹用例：result.agent / result.task 为字符串，且无顶层 agent_version
+    normal = _make_trial(job, name="task-str__dsh__model__1")
+    (normal / "result.json").write_text(json.dumps({
+        "agent_name": "dsh-minimal",
+        "model_name": "deepseek",
+        "agent": "dsh-minimal",
+        "task": "t1",
+        "agent_info": {"name": "dsh-minimal", "version": "0.3.0rc2"},
+    }), encoding="utf-8")
+    rec = scan.load_trial(normal, run_id_hint="run-str-agent")
+    assert rec.agent_name == "dsh-minimal"
+    assert rec.model_name == "deepseek"
+    assert rec.agent_version == "0.3.0rc2"
+
+    # 2. 缺轨迹兜底用例：result.agent 为字符串且无 agent_version / agent_info
+    orphan = job / "orphan-str__dsh__model__1"
+    orphan.mkdir(parents=True)
+    (orphan / "result.json").write_text(json.dumps({
+        "agent_name": "dsh-minimal",
+        "model_name": "deepseek",
+        "agent": "dsh-minimal",
+        "task": "t2",
+        "exception_info": {"exception_type": "RuntimeError", "exception_message": "boom"},
+    }), encoding="utf-8")
+    fallback = scan.load_exception_trial(orphan, run_id_hint="run-str-agent")
+    assert fallback is not None
+    assert fallback.agent_name == "dsh-minimal"
+    assert fallback.agent_version is None
+
+    # 3. load_exception_trial 抛异常时不应中断整批导入，应计入 skipped
+    bad = job / "orphan-bad__dsh__model__1"
+    bad.mkdir(parents=True)
+    (bad / "result.json").write_text(json.dumps({
+        "trial_name": "orphan-bad__dsh__model__1",
+        "exception_info": {"exception_type": "RuntimeError", "exception_message": "bad"},
+    }), encoding="utf-8")
+
+    orig_loader = scan.load_exception_trial
+
+    def flaky_loader(path: Path, run_id_hint: str = ""):
+        if path.name == "orphan-bad__dsh__model__1":
+            raise RuntimeError("corrupt result")
+        return orig_loader(path, run_id_hint=run_id_hint)
+
+    monkeypatch.setattr(scan, "load_exception_trial", flaky_loader)
+    skipped_paths: list[str] = []
+    records, skipped, missing = scan.load_trials(
+        job,
+        run_id_hint="run-str-agent",
+        on_skip=lambda p, _exc: skipped_paths.append(p.name),
+    )
+    assert skipped == 1
+    assert skipped_paths == ["orphan-bad__dsh__model__1"]
+    assert missing == []
+    assert {r.trial_dir.name for r in records} == {
+        "task-str__dsh__model__1",
+        "orphan-str__dsh__model__1",
+    }
+
+
+def test_tool_output_keeps_empty_matched_content_and_exposes_tool_error(tmp_path: Path):
+    trial_dir = tmp_path / "run-empty-tool" / "task-e__dsh__model__1"
+    (trial_dir / "agent").mkdir(parents=True)
+    (trial_dir / "agent" / "trajectory.json").write_text(json.dumps({
+        "schema_version": "ATIF-v1.7",
+        "session_id": "session-empty-tool",
+        "agent": {"name": "dsh-minimal", "version": "0.3.0rc2", "model_name": "m"},
+        "steps": [
+            {"step_id": 1, "source": "user", "timestamp": _iso(0.0), "message": "go"},
+            {
+                "step_id": 2,
+                "source": "agent",
+                "timestamp": _iso(1.0),
+                "model_name": "m",
+                "message": "",
+                "tool_calls": [
+                    {"tool_call_id": "c1", "function_name": "bash", "arguments": {"command": "false"}},
+                    {"tool_call_id": "c2", "function_name": "bash", "arguments": {"command": "echo OK-B"}},
+                ],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "c1",
+                            "content": None,
+                            "extra": {"is_error": True, "error": {"code": "EXIT_1"}},
+                        },
+                        {
+                            "source_call_id": "c2",
+                            "content": "OK-B",
+                        },
+                    ]
+                },
+            },
+        ],
+    }), encoding="utf-8")
+
+    rec = scan.load_trial(trial_dir, run_id_hint="run-empty-tool")
+    plan = planmod.build_span_plan(rec, mode="full", run_name="run-empty-tool")
+    tools = {s.attributes["atif.tool_call_id"]: s for s in plan if s.role == "tool"}
+
+    assert tools["c1"].attributes["langfuse.observation.output"] == ""
+    assert tools["c1"].attributes["atif.tool_is_error"] is True
+    assert tools["c1"].attributes["atif.tool_error"] == {"code": "EXIT_1"}
+    assert "langfuse.observation.level" not in tools["c1"].attributes
+
+    assert tools["c2"].attributes["langfuse.observation.output"] == "OK-B"
+    assert "atif.tool_is_error" not in tools["c2"].attributes
+    assert "atif.tool_error" not in tools["c2"].attributes
+

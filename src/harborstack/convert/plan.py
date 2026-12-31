@@ -186,14 +186,20 @@ def _attach_trial_error(plan: list, trial) -> None:
         last_gen.attributes.update(error)
 
 
+def _matched_observation(step, tool_call_id: Any) -> dict[str, Any] | None:
+    if not tool_call_id:
+        return None
+    for result in step.observation_results:
+        if result.get("source_call_id") == tool_call_id:
+            return result
+    return None
+
+
 def _tool_output(step, tool_call_id: Any) -> str:
-    """按 source_call_id 精确取该调用的观察结果，取不到才回落整段文本。"""
-    if tool_call_id:
-        for result in step.observation_results:
-            if result.get("source_call_id") == tool_call_id:
-                text = text_of(result.get("content"))
-                if text:
-                    return text
+    """按 source_call_id 精确取该调用的观察结果，匹配到但为空也直接返回，找不到才回落整段文本。"""
+    matched = _matched_observation(step, tool_call_id)
+    if matched is not None:
+        return text_of(matched.get("content"))
     return step.observation_text
 
 
@@ -418,9 +424,32 @@ def build_span_plan(trial, mode: str = "structural",
         shared["langfuse.experiment.dataset.id"] = dataset_id
 
     fm = trial.final_metrics or {}
+    fm_extra = fm.get("extra") if isinstance(fm.get("extra"), dict) else {}
+    traj_extra = getattr(trial, "trajectory_extra", None)
+    traj_extra = traj_extra if isinstance(traj_extra, dict) else {}
+    raw_retry = traj_extra.get("llm_retry_count")
+    llm_retry_count = (
+        int(raw_retry)
+        if isinstance(raw_retry, (int, float)) and not isinstance(raw_retry, bool)
+        else None
+    )
+    raw_peak = (
+        fm_extra.get("peak_context_tokens")
+        if "peak_context_tokens" in fm_extra
+        else fm.get("peak_context_tokens")
+    )
+    peak_context_tokens = (
+        int(raw_peak)
+        if isinstance(raw_peak, (int, float)) and not isinstance(raw_peak, bool)
+        else None
+    )
     trace_metadata = {
         "langfuse.trace.metadata.run_id": trial.run_id,
         "langfuse.trace.metadata.job_name": run_name or trial.run_id,
+        "langfuse.trace.metadata.agent_version": getattr(trial, "agent_version", None),
+        "langfuse.trace.metadata.finish_reason": traj_extra.get("finish_reason"),
+        "langfuse.trace.metadata.llm_retry_count": llm_retry_count,
+        "langfuse.trace.metadata.peak_context_tokens": peak_context_tokens,
         "langfuse.trace.metadata.total_prompt_tokens": fm.get("total_prompt_tokens"),
         "langfuse.trace.metadata.total_completion_tokens": fm.get("total_completion_tokens"),
         "langfuse.trace.metadata.total_cached_tokens": fm.get("total_cached_tokens"),
@@ -516,6 +545,8 @@ def build_span_plan(trial, mode: str = "structural",
                 gen_attrs["atif.cost_usd"] = metrics["cost_usd"]
             if step.reasoning_content:
                 gen_attrs["atif.reasoning"] = sanitize(step.reasoning_content, mode)
+            if (reasoning_effort := getattr(step, "reasoning_effort", None)):
+                gen_attrs["atif.reasoning_effort"] = reasoning_effort
             llm_stream = step.extra.get("llm_stream") if isinstance(step.extra, dict) else None
             if isinstance(llm_stream, dict):
                 gen_attrs["atif.llm_stream"] = sanitize(llm_stream, mode)
@@ -565,6 +596,7 @@ def build_span_plan(trial, mode: str = "structural",
                     mode=mode,
                 ))
 
+            matched_obs = _matched_observation(step, call.get("tool_call_id"))
             tool_attrs: dict[str, Any] = {
                 **shared,
                 "langfuse.observation.input": sanitize(call.get("arguments"), mode),
@@ -573,6 +605,15 @@ def build_span_plan(trial, mode: str = "structural",
                 "atif.tool_call_id": call.get("tool_call_id"),
                 "atif.model_name": step.model_name,
             }
+            obs_extra = (
+                matched_obs.get("extra")
+                if isinstance(matched_obs, dict) and isinstance(matched_obs.get("extra"), dict)
+                else {}
+            )
+            if obs_extra.get("is_error"):
+                tool_attrs["atif.tool_is_error"] = True
+            if obs_extra.get("error") is not None:
+                tool_attrs["atif.tool_error"] = sanitize(obs_extra["error"], mode)
             explicit_tool = _explicit_tool_window(step, call)
             if explicit_tool is not None:
                 tool_start, tool_end = explicit_tool
